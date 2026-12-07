@@ -1,0 +1,12 @@
+*
+
+!manage.py
+!pyproject.toml
+!poetry.lock
+!config
+!matters
+!notifications
+!fake_provider
+
+**/__pycache__
+**/*.py[cod]
