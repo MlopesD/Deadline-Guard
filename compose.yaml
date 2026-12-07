@@ -9,6 +9,12 @@ x-django-env: &django-env
   POSTGRES_PORT: "5432"
   REDIS_URL: redis://redis:6379/0
   BANK_HOLIDAYS_URL: ${BANK_HOLIDAYS_URL:-https://www.gov.uk/bank-holidays.json}
+  WEBHOOK_URL: ${WEBHOOK_URL:-http://web:8000/webhooks/provider/}
+  WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-insecure-webhook-secret-change-me}
+  FAKE_PROVIDER_SEED: ${FAKE_PROVIDER_SEED:-deadline-guard}
+  FAKE_PROVIDER_FAILURE_RATE: ${FAKE_PROVIDER_FAILURE_RATE:-0.2}
+  FAKE_PROVIDER_TIMEOUT_RATE: ${FAKE_PROVIDER_TIMEOUT_RATE:-0.1}
+  FAKE_PROVIDER_TIMEOUT_SECONDS: ${FAKE_PROVIDER_TIMEOUT_SECONDS:-10}
 
 services:
   db:
@@ -38,7 +44,7 @@ services:
       context: .
       target: runtime
     environment: *django-env
-    command: sh -c "python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:8000"
+    command: sh -c "python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --threads 4"
     ports:
       - "8000:8000"
     depends_on:

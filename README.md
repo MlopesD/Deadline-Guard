@@ -5,8 +5,8 @@ that fall on a weekend or a UK bank holiday roll over to the next business day, 
 reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
 (project layout, Poetry, Docker, Celery wiring), the data model, the business-day
-calculation and the bank holidays client, and will grow to cover the API, delivery
-pipeline and manual test plan as those pieces land.
+calculation, the bank holidays client and the fake messaging provider, and will grow to
+cover the API, delivery pipeline and manual test plan as those pieces land.
 
 ## Running it
 
@@ -152,6 +152,48 @@ all" case, but GOV.UK adds holidays at short notice (the 2022 Platinum Jubilee, 
 silently ages, and a wrong deadline is worse than one visibly marked as not computed
 yet. The snapshot in `tests/fixtures/` is test data only.
 
+## Fake messaging provider
+
+A sandbox provider at `POST /fake-provider/messages/` (app `fake_provider`). It takes
+`delivery_id`, `channel`, `recipient` and `body`, and behaves like an unreliable real
+provider:
+- `202` with a new `provider_message_id` when it accepts a message.
+- `503` for a share of attempts (`FAKE_PROVIDER_FAILURE_RATE`, default 0.2). Nothing is
+  accepted, so a retry is safe.
+- For another share (`FAKE_PROVIDER_TIMEOUT_RATE`, default 0.1) it accepts the message
+  and then answers only after `FAKE_PROVIDER_TIMEOUT_SECONDS` (default 10), longer than
+  any sensible client timeout. This is the dangerous case in real life: the client gives
+  up, but the message did go out.
+- Idempotent by `delivery_id`: once a message is accepted, the same `delivery_id`
+  returns `200` with the same `provider_message_id` and sends nothing new. That is what
+  makes the timeout case safe to retry.
+- After accepting, it sends a `sent` and then a `delivered` webhook to `WEBHOOK_URL`,
+  each with its own `event_id`, signed with HMAC-SHA256 over `"<timestamp>.<body>"`
+  (headers `X-Fake-Provider-Timestamp` and `X-Fake-Provider-Signature`). Each webhook is a
+  separate Celery task with a delay, so they can arrive out of order. If the receiver is
+  unreachable, the task retries with exponential backoff and jitter, reusing the same
+  `event_id` so the receiver can deduplicate.
+
+**Called over HTTP even though it lives in the same project.** Calling the view as a
+Python function would make timeouts, connection errors and serialization impossible to
+exercise. Going through HTTP keeps the client honest and means swapping in a real
+provider is a URL and credentials change.
+
+**Deterministic failures without shared state.** Each attempt's outcome comes from a hash
+of `FAKE_PROVIDER_SEED`, the `delivery_id` and the attempt number, not from a shared
+random generator. The same requests behave the same way across gunicorn workers and
+restarts, and a retry (a new attempt number) can get a different outcome than the first
+try, as a real flaky provider would.
+
+**State in Redis, not in the database.** Accepted messages and attempt counters live in
+the cache for 24 hours, written with `add` (Redis `SET NX`), so two concurrent requests
+with the same `delivery_id` cannot both be accepted. It is a sandbox; a database table
+would be schema for something that does not exist in production.
+
+**Known gap: no authentication on the fake provider.** A real provider would require an
+API key. It was left out because the endpoint only exists to be called by this service
+inside the compose network.
+
 ## Testing approach
 
 Few tests, aimed at what would hurt in production:
@@ -162,9 +204,14 @@ Few tests, aimed at what would hurt in production:
 - Holidays client: a successful download is cached and reused and the request carries
   its timeout; connection errors, timeouts and HTTP errors fall back to the last good
   copy; no copy at all raises; a malformed feed is rejected and never cached.
+- Fake provider: a repeated `delivery_id` returns the same message and sends nothing new;
+  a simulated failure accepts nothing and a retry can succeed; a simulated timeout still
+  accepts, so the retry gets the same message; webhook signatures match the body and
+  change if the body or timestamp is tampered with; invalid bodies are rejected; outcomes
+  are reproducible and follow the configured rates.
 
-Only the external HTTP call is mocked. Everything else (parsing, validation, the cache
-logic) runs for real against an in-memory cache.
+Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
+logic, the Celery tasks, which run eagerly) runs for real against an in-memory cache.
 
 ## Decisions made for this skeleton
 
@@ -230,6 +277,10 @@ virtualenv and the application code, and runs as an unprivileged `appuser`. The 
 default command is `gunicorn config.wsgi:application`; `manage.py runserver` is a
 development server and is not meant to run as the main process of a container.
 
+**gunicorn with 3 workers and 4 threads each.** With gunicorn's default of a single
+sync worker, one simulated provider timeout (a request sleeping inside `web`) would
+block the whole API for its duration. Threads fit here because the work is I/O-bound.
+
 **Separate `test` and `runtime` targets.** The `test` target adds the dev dependencies
 (pytest, ruff, mypy) on top of the main ones; the `runtime` target never contains them.
 `runtime` is the last stage, which makes it the default build target, and compose also
@@ -245,7 +296,7 @@ zero setup. `.env.example` documents the variables available to override, and
 needed on a given machine (compose picks it up automatically if you create it; it is
 intentionally not committed since `.env` is for local overrides, not shared defaults).
 The `web`, `worker` and `beat` services share one environment block through a YAML
-anchor (`x-django-env`) instead of repeating the same 9 variables three times.
+anchor (`x-django-env`) instead of repeating the same variables three times.
 
 **Postgres volume mounted at `/var/lib/postgresql`, not `.../data`.** Starting with the
 Postgres 18 image, the official entrypoint stores data under a major-version-specific
@@ -266,6 +317,7 @@ directory.
 
 Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
 the data model with its migrations and admin registration, the business-day
-calculation, the GOV.UK holidays client, and their tests (runnable in Docker). Not done
-yet: fake provider, delivery dispatch and retries, webhook receiver, API, and the
-periodic tasks that use all of the above; those are the next commits.
+calculation, the GOV.UK holidays client, the fake messaging provider, and their tests
+(runnable in Docker). Not done yet: delivery dispatch and retries, webhook receiver (until
+then the provider's webhooks get a 404 and retry), API, and the periodic tasks that use
+all of the above; those are the next commits.

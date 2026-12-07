@@ -492,6 +492,7 @@ files = [
 [package.dependencies]
 django = "*"
 django-stubs-ext = ">=6.0.2"
+mypy = {version = ">=1.16,<2.5", optional = true, markers = "extra == \"compatible-mypy\""}
 types-pyyaml = "*"
 typing-extensions = ">=4.11.0"
 
@@ -530,6 +531,33 @@ files = [
 
 [package.dependencies]
 django = ">=5.2"
+
+[[package]]
+name = "djangorestframework-stubs"
+version = "3.18.2"
+description = "PEP-484 stubs for django-rest-framework"
+optional = false
+python-versions = ">=3.11"
+groups = ["dev"]
+files = [
+    {file = "djangorestframework_stubs-3.18.2-py3-none-any.whl", hash = "sha256:fb4bffc3037063535390fd2cfde11f81c182e05949220d4742ffc0485218972c"},
+    {file = "djangorestframework_stubs-3.18.2.tar.gz", hash = "sha256:a8e009eee5e7c78c0a0a28cc69875bd1a44bde5499de085e52461479dc9522b1"},
+]
+
+[package.dependencies]
+django-stubs = [
+    {version = ">=6.1.2"},
+    {version = "*", extras = ["compatible-mypy"], optional = true, markers = "extra == \"compatible-mypy\""},
+]
+mypy = {version = ">=1.13,<2.5", optional = true, markers = "extra == \"compatible-mypy\""}
+types-pyyaml = "*"
+typing-extensions = ">=4.0"
+
+[package.extras]
+compatible-mypy = ["django-stubs[compatible-mypy]", "mypy (>=1.13,<2.5)"]
+coreapi = ["coreapi (>=2.0.0)"]
+markdown = ["types-markdown (>=0.1.5)"]
+requests = ["types-requests"]
 
 [[package]]
 name = "factory-boy"
@@ -1421,4 +1449,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = "~=3.12.0"
-content-hash = "34d2b092482621903d5f497aa89b0223def710d4c8f3fff640a21a689f6af612"
+content-hash = "0d507b6e160d9b0991edc81c8c509d17d6cc0f2d5ee043b01b35132078443d7f"

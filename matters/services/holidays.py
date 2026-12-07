@@ -151,7 +151,7 @@ def load_bank_holidays() -> BankHolidaysPayload:
         HolidayDataUnavailableError: If GOV.UK fails and there is no last good copy either.
     """
     cached_payload: BankHolidaysPayload | None = redis_cache.get(FRESH_CACHE_KEY)
-    if cached_payload is not None:
+    if cached_payload:
         return cached_payload
 
     try:

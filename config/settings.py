@@ -111,6 +111,20 @@ CACHES = {
 BANK_HOLIDAYS_URL = os.environ.get('BANK_HOLIDAYS_URL', 'https://www.gov.uk/bank-holidays.json')
 
 
+# Delivery status webhooks (signed by the provider, received by notifications)
+
+WEBHOOK_URL = os.environ.get('WEBHOOK_URL', 'http://web:8000/webhooks/provider/')
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', 'dev-insecure-webhook-secret-change-me')
+
+
+# Fake messaging provider (sandbox)
+
+FAKE_PROVIDER_SEED = os.environ.get('FAKE_PROVIDER_SEED', 'deadline-guard')
+FAKE_PROVIDER_FAILURE_RATE = float(os.environ.get('FAKE_PROVIDER_FAILURE_RATE', '0.2'))
+FAKE_PROVIDER_TIMEOUT_RATE = float(os.environ.get('FAKE_PROVIDER_TIMEOUT_RATE', '0.1'))
+FAKE_PROVIDER_TIMEOUT_SECONDS = float(os.environ.get('FAKE_PROVIDER_TIMEOUT_SECONDS', '10'))
+
+
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
 

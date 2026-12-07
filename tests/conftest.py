@@ -6,6 +6,7 @@ import pytest
 from django.core.cache import cache
 from pytest_django.fixtures import Settings
 
+from config.celery import app as celery_app
 from matters.services.holidays import BankHolidaysPayload
 
 FIXTURES_DIR = Path(__file__).parent / 'fixtures'
@@ -28,6 +29,20 @@ def locmem_cache(settings: Settings) -> Iterator[None]:
     }
     cache.clear()
     yield
+
+
+@pytest.fixture(autouse=True)
+def eager_celery() -> Iterator[None]:
+    """Run Celery tasks inline instead of sending them to Redis, so tests exercise the real task code.
+
+    Yields:
+        Nothing; tasks run eagerly for the duration of the test.
+    """
+    celery_app.conf.task_always_eager = True
+    celery_app.conf.task_eager_propagates = True
+    yield
+    celery_app.conf.task_always_eager = False
+    celery_app.conf.task_eager_propagates = False
 
 
 @pytest.fixture
