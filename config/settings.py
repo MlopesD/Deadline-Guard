@@ -98,6 +98,18 @@ REDIS_URL = os.environ.get('REDIS_URL', 'redis://redis:6379/0')
 
 CELERY_BROKER_URL = REDIS_URL
 
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': REDIS_URL,
+    },
+}
+
+
+# GOV.UK bank holidays feed
+
+BANK_HOLIDAYS_URL = os.environ.get('BANK_HOLIDAYS_URL', 'https://www.gov.uk/bank-holidays.json')
+
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators

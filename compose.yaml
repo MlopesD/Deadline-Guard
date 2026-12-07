@@ -8,6 +8,7 @@ x-django-env: &django-env
   POSTGRES_HOST: db
   POSTGRES_PORT: "5432"
   REDIS_URL: redis://redis:6379/0
+  BANK_HOLIDAYS_URL: ${BANK_HOLIDAYS_URL:-https://www.gov.uk/bank-holidays.json}
 
 services:
   db:
@@ -33,7 +34,9 @@ services:
       retries: 5
 
   web:
-    build: .
+    build:
+      context: .
+      target: runtime
     environment: *django-env
     command: sh -c "python manage.py migrate --noinput && gunicorn config.wsgi:application --bind 0.0.0.0:8000"
     ports:
@@ -51,7 +54,9 @@ services:
       start_period: 10s
 
   worker:
-    build: .
+    build:
+      context: .
+      target: runtime
     environment: *django-env
     command: celery -A config worker -l info
     depends_on:
@@ -61,13 +66,25 @@ services:
         condition: service_healthy
 
   beat:
-    build: .
+    build:
+      context: .
+      target: runtime
     environment: *django-env
     command: celery -A config beat -l info
     depends_on:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+
+  tests:
+    build:
+      context: .
+      target: test
+    environment: *django-env
+    profiles: ["test"]
+    depends_on:
+      db:
         condition: service_healthy
 
 volumes:

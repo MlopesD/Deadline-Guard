@@ -4,8 +4,9 @@ Backend service for a deadline and reminder engine: matters have deadlines, dead
 that fall on a weekend or a UK bank holiday roll over to the next business day, and
 reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
-(project layout, Poetry, Docker, Celery wiring) and the data model, and will grow to
-cover the API, resilience design and test plan as those pieces land.
+(project layout, Poetry, Docker, Celery wiring), the data model, the business-day
+calculation and the bank holidays client, and will grow to cover the API, delivery
+pipeline and manual test plan as those pieces land.
 
 ## Running it
 
@@ -27,13 +28,36 @@ returns `{"status": "ok"}` after checking both the database and Redis. All servi
 work with the built-in defaults; see `.env.example` for the variables you can override
 by copying it to `.env`.
 
+## Running the tests
+
+Also one command, inside Docker, so nothing needs to be installed locally:
+
+```bash
+docker compose run --rm --build tests
+```
+
+The `tests` service is behind a compose profile, so `docker compose up` never starts it.
+With Poetry installed locally, the same suite and the static checks run with:
+
+```bash
+poetry install
+poetry run pytest
+poetry run ruff check .
+poetry run mypy .
+```
+
+The tests never touch the network or Redis: GOV.UK is mocked and the cache is swapped
+for Django's in-memory cache in `tests/conftest.py`.
+
 ## Project layout
 
 ```
-config/           Django project settings, URLs, WSGI/ASGI, Celery app
-matters/          Matters and deadlines (business-day calculation, holiday data)
-notifications/    Reminders, deliveries, provider integration, webhooks
-fake_provider/    Sandbox messaging provider (fails/times out on purpose, signs webhooks)
+config/              Django project settings, URLs, WSGI/ASGI, Celery app, /health/
+matters/             Matters and deadlines
+matters/services/    Business-day calculation and GOV.UK bank holidays client
+notifications/       Reminders, deliveries, provider integration, webhooks
+fake_provider/       Sandbox messaging provider (fails/times out on purpose, signs webhooks)
+tests/               pytest suite, plus a snapshot of the GOV.UK feed in tests/fixtures/
 ```
 
 Three flat apps at the repo root, no `apps/` wrapper directory: the domain is small
@@ -92,6 +116,55 @@ unique constraint also gives the webhook lookup by provider message id an index.
 **Indexes follow the queries that will run.** (`matter`, `effective_due_date`) for
 listing a matter's deadlines by date, `Reminder.scheduled_at` for the periodic "which
 reminders are due" scan, and `Delivery.status` for finding stuck or pending deliveries.
+
+## Business days and bank holidays
+
+Data source: `https://www.gov.uk/bank-holidays.json`, free and keyless. It returns one
+calendar per division (`england-and-wales`, `scotland`, `northern-ireland`), each a list
+of events with `title`, `date`, `notes` and `bunting`.
+
+**The calculation is pure.** `matters/services/working_days.py` has no I/O: it takes a
+date and a `HolidayCalendar` (a frozen set of holiday dates plus the last year the data
+covers) and walks forward day by day until it finds one that is neither a weekend day
+nor a holiday. That makes it trivially testable and lets the same function be used from
+the API and from background tasks. Divisions genuinely differ, which the tests pin down
+with real dates: Easter Monday is a holiday in England and Wales and in Northern
+Ireland but not in Scotland, and the 2026 World Cup bank holiday (15 June) exists only
+in Scotland.
+
+**Dates beyond the data horizon are flagged, not refused.** GOV.UK only publishes a few
+years ahead (currently up to 2029). A deadline after the last covered year is still
+moved off weekends, but `is_unverified` is set because unannounced holidays cannot be
+checked. This matters for long-lived deadlines such as trademark renewals.
+
+**The client degrades in three steps.** `matters/services/holidays.py`:
+1. Serves the feed from a Redis cache entry that expires after 24 hours.
+2. On a miss, downloads it with explicit connect/read timeouts (3.05s / 5s), validates
+   every division, and only then stores it, both as the 24-hour entry and as a
+   "last good copy" with no expiry. A malformed feed is never cached.
+3. If GOV.UK is down or returns bad data, it falls back to that last good copy. If there
+   is no copy at all, it raises `HolidayDataUnavailableError`; the caller leaves
+   `effective_due_date` empty so it can be computed once the feed is back.
+
+**No bundled copy of the feed as a final fallback.** It would remove the "no data at
+all" case, but GOV.UK adds holidays at short notice (the 2022 Platinum Jubilee, the
+2022 State Funeral, the 2026 World Cup holiday in Scotland). A copy shipped with the code
+silently ages, and a wrong deadline is worse than one visibly marked as not computed
+yet. The snapshot in `tests/fixtures/` is test data only.
+
+## Testing approach
+
+Few tests, aimed at what would hurt in production:
+- Business-day calculation, parametrized with real dates from the GOV.UK feed: the
+  Christmas 2026 case (Friday 25 to Tuesday 29, skipping the weekend and the Boxing
+  Day substitute), Easter per division, Scotland-only holidays, Northern Ireland
+  substitute days, and both sides of the 2029/2030 data horizon.
+- Holidays client: a successful download is cached and reused and the request carries
+  its timeout; connection errors, timeouts and HTTP errors fall back to the last good
+  copy; no copy at all raises; a malformed feed is rejected and never cached.
+
+Only the external HTTP call is mocked. Everything else (parsing, validation, the cache
+logic) runs for real against an in-memory cache.
 
 ## Decisions made for this skeleton
 
@@ -157,6 +230,14 @@ virtualenv and the application code, and runs as an unprivileged `appuser`. The 
 default command is `gunicorn config.wsgi:application`; `manage.py runserver` is a
 development server and is not meant to run as the main process of a container.
 
+**Separate `test` and `runtime` targets.** The `test` target adds the dev dependencies
+(pytest, ruff, mypy) on top of the main ones; the `runtime` target never contains them.
+`runtime` is the last stage, which makes it the default build target, and compose also
+names it explicitly for `web`, `worker` and `beat`. One trade-off: `tests/` is in the
+build context for the `test` target, so its files are also copied into the runtime
+image. They are small and never executed there; keeping a single `COPY . .` was
+preferred over maintaining a second list of paths.
+
 **compose.yaml needs no `.env` file to exist.** Every variable is interpolated as
 `${VAR:-default}` directly in `compose.yaml`, so `docker compose up --build` works with
 zero setup. `.env.example` documents the variables available to override, and
@@ -175,7 +256,7 @@ images) makes the container refuse to start.
 **`.dockerignore` as an allowlist, not a blocklist.** It starts with `*` (ignore
 everything) and then un-ignores only what the running service needs
 (`manage.py`, `pyproject.toml`, `poetry.lock`, `config`, `matters`, `notifications`,
-`fake_provider`). Anything added to the repo later that is not explicitly allowed stays
+`fake_provider`, `tests`). Anything added to the repo later that is not explicitly allowed stays
 out of the build context and the image by default, which also means local planning
 material kept in the repo (for example `CONTEXT.md` or `claude_context/`) never needs to
 be named in `.dockerignore` to be excluded, nor does it need to live outside the project
@@ -184,6 +265,7 @@ directory.
 ## Status
 
 Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
-and the data model with its migrations and admin registration. Not done yet: business
-logic (business-day calculation, holiday client, dispatch and webhook handling), API and
-tests; those are the next commits.
+the data model with its migrations and admin registration, the business-day
+calculation, the GOV.UK holidays client, and their tests (runnable in Docker). Not done
+yet: fake provider, delivery dispatch and retries, webhook receiver, API, and the
+periodic tasks that use all of the above; those are the next commits.

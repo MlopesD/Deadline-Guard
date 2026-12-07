@@ -45,6 +45,10 @@ extend-exclude = ["*/migrations/*"]
 # Django Meta, admin and DRF options are list class attributes by design.
 ignore = ["RUF012"]
 
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+testpaths = ["tests"]
+
 [tool.mypy]
 plugins = ["mypy_django_plugin.main"]
 
