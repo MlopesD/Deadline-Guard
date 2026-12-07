@@ -41,6 +41,10 @@ package-mode = false
 [tool.ruff]
 extend-exclude = ["*/migrations/*"]
 
+[tool.ruff.lint]
+# Django Meta, admin and DRF options are list class attributes by design.
+ignore = ["RUF012"]
+
 [tool.mypy]
 plugins = ["mypy_django_plugin.main"]
 

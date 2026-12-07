@@ -4,8 +4,8 @@ Backend service for a deadline and reminder engine: matters have deadlines, dead
 that fall on a weekend or a UK bank holiday roll over to the next business day, and
 reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
-(project layout, Poetry, Docker, Celery wiring) and will grow to cover the domain model,
-API, resilience design and test plan as those pieces land.
+(project layout, Poetry, Docker, Celery wiring) and the data model, and will grow to
+cover the API, resilience design and test plan as those pieces land.
 
 ## Running it
 
@@ -38,6 +38,60 @@ fake_provider/    Sandbox messaging provider (fails/times out on purpose, signs 
 
 Three flat apps at the repo root, no `apps/` wrapper directory: the domain is small
 enough that the extra nesting would not pay for itself.
+
+## Data model
+
+```
+matters:        Matter 1--* Deadline
+notifications:  Deadline 1--* Reminder 1--1 Delivery        WebhookEvent (standalone)
+```
+
+- **Matter**: a case or file. `reference` is unique; `division` is one of
+  `england-and-wales`, `scotland`, `northern-ireland`, the exact keys of the GOV.UK
+  bank holidays feed, so it picks which holiday calendar applies.
+- **Deadline**: `due_date` is the date as entered; `effective_due_date` is the same
+  date moved to the next business day if it falls on a weekend or bank holiday.
+  It is nullable so a deadline can still be stored while the holiday feed is
+  unavailable, and `is_unverified` marks dates beyond the feed's horizon (GOV.UK only
+  publishes a few years ahead).
+- **Reminder**: when to notify, through which channel, and to whom.
+- **Delivery**: the send job for one reminder, and the equivalent of a job-tracking
+  table (`status`, `attempts`, `last_error`, `claimed_at`). See below.
+- **WebhookEvent**: every delivery-status callback received from the provider, stored
+  once per `provider_event_id`.
+
+Normal flow: Celery beat finds reminders whose `scheduled_at` has passed and that have
+no delivery yet, creates a `pending` delivery for each and enqueues a send task. The
+worker claims the delivery (`pending -> sending`), calls the provider and records
+`sent` plus the provider's message id. Later the provider calls back with a signed
+webhook; the webhook view stores a `WebhookEvent` and moves the matching delivery
+forward to `delivered` or `failed`.
+
+**`Delivery` is the job record, so there is no separate jobs table.** It plays the role
+a DynamoDB job table plays next to SQS: one row per unit of work with its status. The
+duplicate protection does not come from reading the status (two workers can both read
+`pending`), it comes from the database:
+- `OneToOneField` to `Reminder`: a reminder can never get a second delivery; retries
+  increment `attempts` on the same row instead of creating new rows.
+- `delivery_id` (UUID, unique) is sent to the provider as the idempotency key, so a
+  retry after a crash that happened after the provider accepted the message does not
+  produce a second message.
+- `claimed_at` lets a periodic task find deliveries stuck in `sending` (worker died
+  mid-send) and re-queue them.
+
+**`WebhookEvent` is the same idea for inbound traffic.** `Delivery` deduplicates what we
+send; `WebhookEvent.provider_event_id` (unique) deduplicates what we receive, since
+providers retry webhooks and can deliver the same event more than once.
+
+**`provider_message_id` is `null=True` together with `unique=True`.** Django's
+convention is to avoid `null` on text fields and use `""` instead, with a documented
+exception for exactly this case: several deliveries without a provider id yet would all
+be `""` and violate the unique constraint, while several `NULL` values do not. The
+unique constraint also gives the webhook lookup by provider message id an index.
+
+**Indexes follow the queries that will run.** (`matter`, `effective_due_date`) for
+listing a matter's deadlines by date, `Reminder.scheduled_at` for the periodic "which
+reminders are due" scan, and `Delivery.status` for finding stuck or pending deliveries.
 
 ## Decisions made for this skeleton
 
@@ -129,6 +183,7 @@ directory.
 
 ## Status
 
-Skeleton only: Django project, the 3 apps as empty shells, Docker/compose, env-based
-settings, Celery wiring and `/health/`. No models, business logic, API or tests yet;
-those are the next commits.
+Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
+and the data model with its migrations and admin registration. Not done yet: business
+logic (business-day calculation, holiday client, dispatch and webhook handling), API and
+tests; those are the next commits.
