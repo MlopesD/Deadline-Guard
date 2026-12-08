@@ -46,6 +46,8 @@ FROM app-base AS runtime
 COPY --from=builder /app/.venv /app/.venv
 COPY . .
 
+RUN python manage.py collectstatic --noinput
+
 RUN chown -R appuser:appuser /app
 
 USER appuser

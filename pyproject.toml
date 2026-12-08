@@ -14,7 +14,8 @@ dependencies = [
     "redis (~=8.2)",
     "requests (>=2.34.2,<3.0.0)",
     "gunicorn (~=27.0)",
-    "packaging (~=26.4)"
+    "packaging (~=26.4)",
+    "whitenoise (~=6.12)"
 ]
 
 
@@ -49,6 +50,8 @@ ignore = ["RUF012"]
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings"
 testpaths = ["tests"]
+# WhiteNoise warns when collectstatic has not run; static files are only collected in the Docker image.
+filterwarnings = ["ignore:No directory at:UserWarning"]
 
 [tool.mypy]
 plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]

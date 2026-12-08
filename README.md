@@ -1,537 +1,389 @@
 # deadline-guard
 
-Backend service for a deadline and reminder engine: matters have deadlines, deadlines
-that fall on a weekend or a UK bank holiday roll over to the next business day, and
-reminders go out through a swappable, sandboxed messaging provider. This is a
-work-in-progress take-home project. This document currently covers the skeleton
-(project layout, Poetry, Docker, Celery wiring), the data model, the business-day
-calculation, the bank holidays client, the fake messaging provider, the delivery
-pipeline, the webhook receiver and the API, and will grow to cover the manual test plan
-and example requests.
+A deadline and reminder engine. Matters have deadlines. When a deadline falls on a weekend
+or a UK bank holiday, it rolls over to the next business day. Reminders before each deadline
+are sent through a sandboxed messaging provider, which confirms delivery with signed webhooks.
 
-## Running it
+Stack: Django 5.2, Django REST Framework, PostgreSQL 18, Celery 5 with Redis 8.
 
-One command, no accounts or API keys required:
+**Why this track.** It is a small domain with real reliability problems: messages must never
+be sent twice, every step must be safe to retry, and callbacks arrive late, twice or out of
+order. That maps directly to at-least-once queues, idempotency and signed webhooks, which is
+the kind of backend work I do day to day. **Why GOV.UK bank holidays.** It is the official
+source, free and keyless, and split by division (England and Wales, Scotland, Northern
+Ireland). It also brings two real edge cases: the same date is a holiday in one division but
+not another, and only a year or two ahead is published.
+
+## Run it
 
 ```bash
 docker compose up --build
 ```
 
-This starts 5 services: `db` (PostgreSQL), `redis`, `web` (Django + DRF via gunicorn),
-`worker` (Celery worker) and `beat` (Celery beat). `web` runs database migrations and
-creates a demo user on startup before serving. Once it reports healthy:
+You don't need any accounts, API keys or `.env` file. Every setting has a working default;
+`.env.example` lists the ones you can override.
 
-```bash
-curl http://localhost:8000/health/
-```
+On startup, `web` runs the migrations and then sets up the demo data:
 
-returns `{"status": "ok"}` after checking both the database and Redis. All services
-work with the built-in defaults; see `.env.example` for the variables you can override
-by copying it to `.env`.
+| What | Value |
+|---|---|
+| Demo user (API and admin) | `demo` / `dev-insecure-demo-password-change-me` |
+| Health check | `GET http://localhost:8000/health/` returns `{"status": "ok"}` once Postgres and Redis both answer |
+| Admin | http://localhost:8000/admin/ |
+| API root | http://localhost:8000/api/ (after logging in to the admin, the API can also be browsed in HTML) |
 
-A quick tour of the API with the demo user (`demo` /
-`dev-insecure-demo-password-change-me`, also valid for `/admin/`):
+### Data it loads and creates
 
-```bash
-TOKEN=$(curl -s -X POST localhost:8000/api/auth/token/ \
-  -d username=demo -d password=dev-insecure-demo-password-change-me \
-  | python3 -c "import sys, json; print(json.load(sys.stdin)['token'])")
+- **UK bank holidays** come from `https://www.gov.uk/bank-holidays.json`, for each division:
+  England and Wales, Scotland, Northern Ireland.
+- **Example matters** are created for the demo user, once. Each one shows a different behaviour:
 
-curl -s -X POST localhost:8000/api/matters/ -H "Authorization: Token $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"reference": "TM-2026-001", "title": "Trademark renewal", "division": "england-and-wales"}'
+| Matter | Due date | What it shows |
+|---|---|---|
+| TM-DEMO-001 | next 25 Dec | Rolls over Christmas, the weekend and Boxing Day: 2026-12-25 becomes 2026-12-29 |
+| TM-DEMO-002 | today | Reminders are due right away, so deliveries, retries and webhooks show up in the admin within a minute |
+| TM-DEMO-003 | 2027-03-29 | Easter Monday in England and Wales: becomes 2027-03-30 |
+| TM-DEMO-004 | 2027-03-29 | Same date in Scotland, where it is not a holiday: stays 2027-03-29 |
+| TM-DEMO-005 | 2031-06-02 | GOV.UK has not published 2031 yet, so the date is kept and flagged `is_unverified` |
 
-curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"matter": 1, "due_date": "2026-12-25",
-       "reminders": [{"days_before": 7, "channel": "email", "recipient": "paralegal@example.com"}]}'
-```
+### Things to try
 
-The deadline comes back with `effective_due_date` `2026-12-29` (Christmas Day, the
-weekend and the Boxing Day substitute skipped) and a reminder scheduled for
-`2026-12-22T09:00:00Z`.
+Follow the [manual test plan](#manual-test-plan): it walks through the API, the admin and
+the failure cases, command by command.
 
-## Running the tests
-
-Also one command, inside Docker, so nothing needs to be installed locally:
+### Tests
 
 ```bash
 docker compose run --rm --build tests
 ```
 
-The `tests` service is behind a compose profile, so `docker compose up` never starts it.
-With Poetry installed locally, the same suite and the static checks run against the
-compose Postgres, published on `localhost:5432` (set `POSTGRES_HOST_PORT` to use another
-host port, and `POSTGRES_PORT` to match):
+Or run them locally against the compose Postgres:
 
 ```bash
-poetry install
-docker compose up -d db
-poetry run pytest
-poetry run ruff check .
-poetry run mypy .
+poetry install && docker compose up -d db
+poetry run pytest && poetry run ruff check . && poetry run mypy .
 ```
 
-Tests that need the database use a real Postgres test database (pytest-django creates and
-drops it) and build their rows with the factory-boy factories in `tests/factories.py`.
-They never touch the network or Redis: outgoing HTTP is mocked, the cache is swapped for
-Django's in-memory cache and Celery tasks run eagerly, all in `tests/conftest.py`.
+The tests use a real Postgres database, factory-boy factories, mocked HTTP, an in-memory
+cache and eager Celery. They never call the network.
 
-## Project layout
+## How it works
+
+![Deadline and reminder delivery flow](docs/Deadline-guard.png)
+
+1. **Deadline created** (`POST /api/deadlines/`). The effective due date is worked out from
+   the bank holidays already cached in Redis, so the request never waits for GOV.UK. One
+   `Reminder` row is stored per reminder, scheduled for 09:00 Europe/London `days_before`
+   days before the effective date.
+2. **Dispatch** (Celery Beat, every 30 s). For each due reminder, a `Delivery` (status
+   `pending`) is created, and a `send_delivery` task is queued in Redis once the
+   transaction commits.
+3. **Send** (Celery worker). The worker claims the delivery atomically (`sending`) and calls
+   the provider with the delivery's UUID as the idempotency key. If the provider accepts it,
+   the status becomes `sent`. If it fails, the worker retries with exponential backoff, up
+   to 5 times. After that, or after a permanent error, the status becomes `failed`.
+4. **Provider callback.** The fake provider posts signed status webhooks to
+   `/webhooks/provider/`: `sent` after about 1 s, then `delivered` after about 3 s. Each
+   event is stored as a `WebhookEvent` linked to its delivery, and moves the status forward:
+   `delivered`.
+5. **Manual re-drive.** A `failed` delivery can be sent again with
+   `POST /api/deliveries/{id}/retry/`. This works like a dead-letter queue that is
+   re-driven by hand.
 
 ```
-config/              Settings, URLs, Celery app, /health/, API error handler
-matters/             Matters and deadlines
-matters/api/         Matter and deadline endpoints
-matters/services/    Business-day calculation, GOV.UK bank holidays client, deadline creation
-notifications/       Reminders, deliveries, provider integration, webhooks
-notifications/api/   Reminder endpoints and the provider webhook receiver
-fake_provider/       Sandbox messaging provider (fails/times out on purpose, signs webhooks)
-tests/               pytest suite, plus a snapshot of the GOV.UK feed in tests/fixtures/
+pending -> sending -> sent -> delivered
+              |                  ^
+              v                  |  (late webhook)
+            failed --(retry)--> pending
 ```
 
-Three flat apps at the repo root, no `apps/` wrapper directory: the domain is small
-enough that the extra nesting would not pay for itself.
+## Compose services
 
-## Data model
+| Service | Role |
+|---|---|
+| `db` | PostgreSQL. Holds all application data |
+| `redis` | Celery broker (the task queue) and Django cache |
+| `web` | Django and DRF on gunicorn: API, admin, webhook receiver and the fake provider. Runs the migrations and the demo setup on start |
+| `worker` | Celery worker: sends deliveries, refreshes bank holidays, posts the fake provider's webhooks |
+| `beat` | Celery Beat: triggers the periodic tasks below |
+| `tests` | Runs the test suite. Behind the `test` profile, so `up` never starts it |
 
-```
-matters:        User 1--* Matter 1--* Deadline
-notifications:  Deadline 1--* Reminder 1--1 Delivery 1--* WebhookEvent
-```
-
-- **Matter**: a case or file, owned by one user, who is the only one who can see it and
-  everything under it. `reference` is unique; `division` is one of
-  `england-and-wales`, `scotland`, `northern-ireland`, the exact keys of the GOV.UK
-  bank holidays feed, so it picks which holiday calendar applies.
-- **Deadline**: `due_date` is the date as entered; `effective_due_date` is the same
-  date moved to the next business day if it falls on a weekend or bank holiday.
-  It is nullable so a deadline can still be stored while the holiday feed is
-  unavailable, and `is_unverified` marks dates beyond the feed's horizon (GOV.UK only
-  publishes a few years ahead).
-- **Reminder**: when to notify, through which channel, and to whom. `days_before` is
-  kept next to `scheduled_at` so the reminder can be rescheduled if the effective due
-  date changes.
-- **Delivery**: the send job for one reminder, and the equivalent of a job-tracking
-  table (`status`, `attempts`, `last_error`, `claimed_at`). See below.
-- **WebhookEvent**: every delivery-status callback received from the provider, stored
-  once per `provider_event_id`. Its nullable `delivery` link (null for events naming an
-  unknown delivery) gives each delivery an audit trail of what the provider reported,
-  shown inline in the admin.
-
-Normal flow: Celery beat finds reminders whose `scheduled_at` has passed and that have
-no delivery yet, creates a `pending` delivery for each and enqueues a send task. The
-worker claims the delivery (`pending -> sending`), calls the provider and records
-`sent` plus the provider's message id. Later the provider calls back with a signed
-webhook; the webhook view stores a `WebhookEvent` and moves the matching delivery
-forward to `delivered` or `failed`.
-
-**`Delivery` is the job record, so there is no separate jobs table.** It plays the role
-a DynamoDB job table plays next to SQS: one row per unit of work with its status. The
-duplicate protection does not come from reading the status (two workers can both read
-`pending`), it comes from the database:
-- `OneToOneField` to `Reminder`: a reminder can never get a second delivery; retries
-  increment `attempts` on the same row instead of creating new rows.
-- `delivery_id` (UUID, unique) is sent to the provider as the idempotency key, so a
-  retry after a crash that happened after the provider accepted the message does not
-  produce a second message.
-- `claimed_at` lets a periodic task find deliveries stuck in `sending` (worker died
-  mid-send) and re-queue them.
-
-**`WebhookEvent` is the same idea for inbound traffic.** `Delivery` deduplicates what we
-send; `WebhookEvent.provider_event_id` (unique) deduplicates what we receive, since
-providers retry webhooks and can deliver the same event more than once.
-
-**`provider_message_id` is `null=True` together with `unique=True`.** Django's
-convention is to avoid `null` on text fields and use `""` instead, with a documented
-exception for exactly this case: several deliveries without a provider id yet would all
-be `""` and violate the unique constraint, while several `NULL` values do not. The
-unique constraint also gives the webhook lookup by provider message id an index.
-
-**Indexes follow the queries that will run.** (`matter`, `effective_due_date`) for
-listing a matter's deadlines by date, `Reminder.scheduled_at` for the periodic "which
-reminders are due" scan, and `Delivery.status` for finding stuck or pending deliveries.
-
-## Business days and bank holidays
-
-Data source: `https://www.gov.uk/bank-holidays.json`, free and keyless. It returns one
-calendar per division (`england-and-wales`, `scotland`, `northern-ireland`), each a list
-of events with `title`, `date`, `notes` and `bunting`.
-
-**The calculation is pure.** `matters/services/working_days.py` has no I/O: it takes a
-date and a `HolidayCalendar` (a frozen set of holiday dates plus the last year the data
-covers) and walks forward day by day until it finds one that is neither a weekend day
-nor a holiday. That makes it trivially testable and lets the same function be used from
-the API and from background tasks. Divisions genuinely differ, which the tests pin down
-with real dates: Easter Monday is a holiday in England and Wales and in Northern
-Ireland but not in Scotland, and the 2026 World Cup bank holiday (15 June) exists only
-in Scotland.
-
-**Dates beyond the data horizon are flagged, not refused.** GOV.UK only publishes a few
-years ahead (currently up to 2029). A deadline after the last covered year is still
-moved off weekends, but `is_unverified` is set because unannounced holidays cannot be
-checked. This matters for long-lived deadlines such as trademark renewals.
-
-**The client degrades in three steps.** `matters/services/holidays.py`:
-1. Serves the feed from a Redis cache entry that expires after 24 hours.
-2. On a miss, downloads it with explicit connect/read timeouts (3.05s / 5s), validates
-   every division, and only then stores it, both as the 24-hour entry and as a
-   "last good copy" with no expiry. A malformed feed is never cached.
-3. If GOV.UK is down or returns bad data, it falls back to that last good copy. If there
-   is no copy at all, it raises `HolidayDataUnavailableError`; the caller leaves
-   `effective_due_date` empty so it can be computed once the feed is back.
-
-**No bundled copy of the feed as a final fallback.** It would remove the "no data at
-all" case, but GOV.UK adds holidays at short notice (the 2022 Platinum Jubilee, the
-2022 State Funeral, the 2026 World Cup holiday in Scotland). A copy shipped with the code
-silently ages, and a wrong deadline is worse than one visibly marked as not computed
-yet. The snapshot in `tests/fixtures/` is test data only.
-
-**The API request never calls GOV.UK.** Creating a deadline reads the holiday data from
-the cache only (fresh or last good copy). If nothing is cached, the deadline is saved
-with an empty `effective_due_date`, its reminders are scheduled from the original due
-date, and the request queues `refresh_effective_due_dates`. That task downloads the feed
-(retrying with backoff while GOV.UK is down), computes the missing dates and reschedules
-the reminders that have not been sent. The same task runs when a worker starts, so the
-cache is warm before the first request, and daily through Beat, which also re-checks
-`is_unverified` deadlines in case GOV.UK has published another year.
-
-## Fake messaging provider
-
-A sandbox provider at `POST /fake-provider/messages/` (app `fake_provider`). It takes
-`delivery_id`, `channel`, `recipient` and `body`, and behaves like an unreliable real
-provider:
-- `202` with a new `provider_message_id` when it accepts a message.
-- `503` for a share of attempts (`FAKE_PROVIDER_FAILURE_RATE`, default 0.2). Nothing is
-  accepted, so a retry is safe.
-- For another share (`FAKE_PROVIDER_TIMEOUT_RATE`, default 0.1) it accepts the message
-  and then answers only after `FAKE_PROVIDER_TIMEOUT_SECONDS` (default 10), longer than
-  any sensible client timeout. This is the dangerous case in real life: the client gives
-  up, but the message did go out.
-- Idempotent by `delivery_id`: once a message is accepted, the same `delivery_id`
-  returns `200` with the same `provider_message_id` and sends nothing new. That is what
-  makes the timeout case safe to retry.
-- After accepting, it sends a `sent` and then a `delivered` webhook to `WEBHOOK_URL`,
-  each with its own `event_id`, signed with HMAC-SHA256 over `"<timestamp>.<body>"`
-  (headers `X-Fake-Provider-Timestamp` and `X-Fake-Provider-Signature`). Each webhook is a
-  separate Celery task with a delay, so they can arrive out of order. If the receiver is
-  unreachable, the task retries with exponential backoff and jitter, reusing the same
-  `event_id` so the receiver can deduplicate.
-
-**Called over HTTP even though it lives in the same project.** Calling the view as a
-Python function would make timeouts, connection errors and serialization impossible to
-exercise. Going through HTTP keeps the client honest and means swapping in a real
-provider is a URL and credentials change.
-
-**Deterministic failures without shared state.** Each attempt's outcome comes from a hash
-of `FAKE_PROVIDER_SEED`, the `delivery_id` and the attempt number, not from a shared
-random generator. The same requests behave the same way across gunicorn workers and
-restarts, and a retry (a new attempt number) can get a different outcome than the first
-try, as a real flaky provider would.
-
-**State in Redis, not in the database.** Accepted messages and attempt counters live in
-the cache for 24 hours, written with `add` (Redis `SET NX`), so two concurrent requests
-with the same `delivery_id` cannot both be accepted. It is a sandbox; a database table
-would be schema for something that does not exist in production.
-
-**Known gap: no authentication on the fake provider.** A real provider would require an
-API key. It was left out because the endpoint only exists to be called by this service
-inside the compose network.
-
-## Delivery pipeline
-
-Celery over Redis is at-least-once: a task can run twice (a redelivered message, Beat
-queueing the same delivery again, a retry after a timeout that actually got through).
-The pipeline does not try to prevent duplicate runs; it makes them harmless.
-
-1. **Beat, every 30 seconds** (`dispatch_due_reminders`): creates a `Delivery` for every
-   reminder whose `scheduled_at` has passed and has none yet, with
-   `bulk_create(ignore_conflicts=True)`. The one-to-one link between reminder and delivery
-   means overlapping runs cannot create a second one. It queues a send task per new
-   delivery with `transaction.on_commit`, so a worker never looks for a row that is not
-   committed yet.
-2. **Worker** (`send_delivery`): claims the delivery inside a transaction with
-   `select_for_update(skip_locked=True)`. Only a `pending` delivery, or a `sending` one
-   whose claim is older than 60 seconds, can be claimed; the claim moves it to `sending`,
-   increments `attempts` and stores `claimed_at`. A second worker skips the locked row
-   instead of waiting, and a run that finds nothing to claim does nothing.
-3. **Send**: the message goes to the provider with `delivery_id` as its idempotency key
-   and explicit connect/read timeouts.
-   - Accepted: stores `provider_message_id` and moves `sending` to `sent` in one
-     conditional `UPDATE`, so a webhook that already set `delivered` is not undone.
-   - Timeout, connection error, 429 or 5xx: back to `pending` with `last_error`, retried
-     with exponential backoff and full jitter (up to 5 retries, 5s base, 300s cap). If a
-     timed-out attempt did reach the provider, the retry gets the same
-     `provider_message_id` back instead of a second message.
-   - Other 4xx, or the last retry failing: `failed`, with the error in `last_error`.
-4. **Recovery**: the same Beat run re-queues deliveries that look lost: `sending` with an
-   expired claim (the worker died mid-send) or `pending` for more than 10 minutes (the
-   queued task was lost). `task_acks_late` and `task_reject_on_worker_lost` also make Redis
-   redeliver a task whose worker died, after the broker's visibility timeout (1 hour by
-   default); the Beat sweep is what recovers it within a minute.
-
-**The `Delivery` table is the dead-letter queue.** Celery over Redis has no native DLQ. A
-delivery that runs out of retries stays in the table as `failed`, with `attempts` and
-`last_error`. It is durable (Postgres, not Redis), listed by `GET
-/api/deliveries/?status=failed` and in the admin, and re-driven by `POST
-/api/deliveries/{id}/retry/`, which moves it back to `pending` and queues a new send task
-with a fresh set of retries. That is safe because the delivery keeps its `delivery_id`: if
-the provider did accept an earlier attempt, it returns the same message instead of
-sending a second one.
-
-**Re-driving is manual on purpose.** A delivery fails for good either on a `4xx` (a
-recipient or message the provider rejects, which would fail again on every retry) or
-after an outage longer than the retry window. Retrying all of them automatically would
-loop on the first kind and could send reminders for deadlines that have already passed.
-As with an SQS dead-letter queue, a person looks at the error and decides; in production
-the number of `failed` deliveries would also raise an alert.
-
-**The provider is a `Protocol`.** `notifications/providers/base.py` defines
-`MessagingProvider.send(OutgoingMessage) -> SendResult` and two errors (temporary,
-permanent). `HttpMessagingProvider` is the only implementation; the URL comes from
-`MESSAGING_PROVIDER_URL`, which points at the fake provider by default.
-
-**Rate limiting.** `send_delivery` has a Celery `rate_limit` (`MESSAGING_PROVIDER_RATE_LIMIT`,
-default `20/s`). It applies per worker process, so the real ceiling is that times the
-number of workers; a global limit would need a shared token bucket in Redis.
-
-## Webhook receiver
-
-`POST /webhooks/provider/` takes the provider's status events (`event_id`,
-`delivery_id`, `provider_message_id`, `status` of `sent`, `delivered` or `failed`).
-
-1. **Signature first, on the raw body.** The HMAC-SHA256 of `"<timestamp>.<body>"` is
-   checked against the raw request bytes before DRF parses anything, since re-serialising
-   the JSON could change the bytes. The comparison uses `hmac.compare_digest`, which
-   takes the same time wherever the strings differ. A timestamp more than 5 minutes away
-   from now is rejected, so a captured webhook cannot be replayed later. Any failure
-   returns `401` with a generic message; the specific reason only goes to the log.
-2. **Deduplicate.** The event is stored with `get_or_create` on the unique
-   `provider_event_id`; a second copy returns `200` with `duplicate` and changes nothing.
-3. **Only move forward.** The delivery row is locked (`select_for_update`) and the new
-   status is applied only from an allowed previous status: `sent` from
-   `pending`/`sending`/`failed`, `delivered` from those plus `sent`, `failed` from
-   `pending`/`sending`/`sent`. A late `sent` after `delivered` is stored but `ignored`.
-   `failed` can move forward because the provider knows better than our worker, which
-   may have given up on timeouts for a message that did go out.
-4. **Fill in the provider's message id** if the worker never got it (its request timed
-   out after the provider had accepted).
-
-Steps 2 to 4 run in one transaction: if anything fails, the event is not stored either,
-the provider gets a `5xx` and retries. Events for an unknown `delivery_id` are stored
-unprocessed (`processed_at` empty, no delivery link) and answered with `200`; a `4xx`
-would make the provider retry forever something that can never succeed.
-
-**The receiver has its own signature code instead of importing the fake provider's.**
-The receiver implements the provider's documented scheme; the sandbox app would not
-exist in production. A test signs with the fake provider's code and verifies with the
-receiver's, so the two cannot drift apart.
+The fake provider is a Django app inside `web`, at `/fake-provider/messages/`. Pointing
+`MESSAGING_PROVIDER_URL` at a real provider replaces it.
 
 ## API
 
-All endpoints are under `/api/`, JSON in and out.
+All endpoints except the token one need `Authorization: Token <token>`. Each user only
+sees their own matters; anything else returns 404. Lists are paginated (20 per page).
+Errors share one shape: `{"error": {"code", "message", "details"}}`.
 
-| Method and path | What it does |
+| Endpoint | What it does |
 |---|---|
 | `POST /api/auth/token/` | Exchange `username` and `password` for a token |
-| `GET, POST /api/matters/` | List or create your matters |
+| `GET, POST /api/matters/` | List or create your matters (`reference`, `title`, `division`) |
 | `GET /api/matters/{id}/` | A matter with its deadlines |
-| `GET, POST /api/deadlines/` | List (`?matter=<id>`) or create deadlines, with their reminders |
+| `GET, POST /api/deadlines/` | List (`?matter=`) or create a deadline with up to 10 reminders |
 | `GET /api/deadlines/{id}/` | A deadline with its reminders and their delivery status |
-| `GET /api/reminders/` | List reminders (`?deadline=<id>`) with their delivery status |
-| `GET /api/deliveries/` | List deliveries (`?status=`, `?reminder=<id>`) with attempts, last error and provider events |
-| `GET /api/deliveries/{id}/` | A delivery with its full history |
-| `POST /api/deliveries/{id}/retry/` | Send a `failed` delivery again (`202`); any other status is a `409` |
+| `GET /api/reminders/` | List reminders (`?deadline=`) with their delivery status |
+| `GET /api/deliveries/` | List deliveries (`?status=`, `?reminder=`) with attempts, last error and provider events |
+| `GET /api/deliveries/{id}/` | One delivery with its full event history |
+| `POST /api/deliveries/{id}/retry/` | Re-send a `failed` delivery (202). Any other status returns 409 |
+| `POST /webhooks/provider/` | Provider status callbacks, HMAC-signed. No token |
+| `POST /fake-provider/messages/` | The sandboxed provider. No token |
+| `GET /health/` | Checks Postgres and Redis. Returns 200 or 503 |
 
-**Authentication: DRF tokens.** Every endpoint except the token one requires
-`Authorization: Token <key>`. Tokens over Basic auth so the password is sent once, not on
-every request. The token endpoint keeps the anonymous rate limit (DRF's built-in view
-disables it), so passwords cannot be guessed at full speed.
+## Celery and Redis
 
-**Each user only sees their own data.** Querysets are filtered by the owner of the
-matter, so another user's matter, deadline or reminder is a `404`, not a `403`, and
-creating a deadline on another user's matter fails with the same error as a matter id
-that does not exist. Neither response reveals that the object exists.
+| Task | Trigger | What it does |
+|---|---|---|
+| `dispatch_due_reminders` | Beat, every 30 s | Creates the deliveries for due reminders and queues one `send_delivery` per delivery. Also re-queues stalled or abandoned ones |
+| `send_delivery` | Queued by dispatch | Sends one delivery. Retries with full-jitter backoff (5 s base, 300 s cap, 5 retries), rate limited to 20 per second |
+| `refresh_effective_due_dates` | Worker start, Beat daily, and when a deadline was created without holiday data | Downloads the bank holidays and fills in effective dates that are missing or unverified |
+| `post_webhook` | Queued by the fake provider | Delivers the signed `sent` and `delivered` callbacks, with retries |
 
-**Creating a deadline creates its reminders.** The body takes `matter`, `due_date` (today
-or later) and up to 10 `reminders`, each `{days_before, channel, recipient}`. A reminder
-is scheduled at 09:00 UK time `days_before` days before the effective due date, which is
-09:00 UTC in winter and 08:00 UTC in summer. The recipient is checked against the
-channel: an email address for email, an international (E.164) number for SMS. A reminder
-whose time has already passed is sent on the next Beat run rather than rejected: for a
-legal deadline, late is better than never.
+What Redis stores:
 
-**One error format.** A custom DRF exception handler turns every error into:
+- **The Celery queue.** Tasks are acknowledged late (`acks_late`) and taken one at a time
+  (`prefetch_multiplier=1`), so a task whose worker crashes is redelivered.
+- **The bank holidays cache.** A fresh copy that expires after 24 h, plus a last-good copy
+  with no expiry, which is used when GOV.UK is down.
+- **The fake provider's idempotency keys,** one per delivery UUID, so re-sending a message
+  never produces a second one.
 
-```json
-{"error": {"code": "validation_error", "message": "Invalid input.", "details": {"due_date": ["Due date cannot be in the past."]}}}
+## Edge cases handled
+
+- **Weekends and bank holidays roll forward,** using the division's calendar. Substitute
+  days (for example when Christmas falls on a Saturday) are included.
+- **GOV.UK down at create time.** The deadline is saved without an effective date and the
+  refresh task fills it in later. API requests never block on GOV.UK.
+- **Dates beyond the published years** are kept as entered and flagged `is_unverified`, then
+  re-checked by the daily refresh.
+- **Past due dates are rejected.** Reminders are always computed at 09:00 London time,
+  including across daylight saving time changes.
+- **Duplicate sends.** A reminder has at most one delivery (OneToOne). A delivery is claimed
+  with `SELECT ... FOR UPDATE SKIP LOCKED`. The provider deduplicates on the delivery UUID.
+- **Crashed workers.** A claim expires after 60 s and the delivery is picked up again. A
+  delivery stuck in `pending` is re-queued after 10 minutes.
+- **Provider timeouts and 5xx/429 responses** are temporary errors and are retried. Other
+  4xx responses are permanent and fail the delivery straight away.
+- **Webhooks**
+  - **Forged or replayed:** rejected by the HMAC-SHA256 signature check and a 5-minute
+    timestamp window.
+  - **Duplicate:** ignored, since there is a unique event id.
+  - **Out of order:** a status never moves backwards.
+  - **Late:** a `delivered` webhook can still move a `failed` delivery forward.
+- **The status always moves forward,** because every status write is a conditional UPDATE.
+- **Throttling:** 30 requests per minute anonymous, 600 per minute per user. The webhook and
+  the fake provider are exempt.
+
+## Admin
+
+Log in at `/admin/` as `demo`. You can follow a reminder end to end, from Matter to Deadline
+to Reminder to Delivery to WebhookEvent:
+
+- **Matters and Deadlines:** due date next to the effective date, and the `is_unverified` flag.
+- **Reminders:** when each one is scheduled, and on which channel.
+- **Deliveries:** filter by status. Each delivery shows its attempts, last error, provider
+  message id and, inline, every webhook event received for it, with its payload and
+  timestamps.
+- **Webhook events:** the raw event log, linked back to its delivery.
+
+## Scaling and performance
+
+- **Sending is I/O-bound.** The worker spends its time waiting on the provider, so the GIL is
+  not the limit. The lever is the Celery pool: more prefork processes, more workers, or a
+  gevent pool for many concurrent HTTP calls. That is why the code has no threads or async.
+- **No Memcached.** Redis is already there and serves as the cache.
+- **No N+1.** List endpoints use `select_related` and `prefetch_related`; tests check the
+  query count stays the same as the number of rows grows.
+- **Slow work stays out of requests.** GOV.UK and the provider are only called from workers.
+- **Profiling**, if needed: `django-silk` or `EXPLAIN ANALYZE` for the API queries, and
+  Celery task timings plus queue depth (Flower or Redis `LLEN`) for the pipeline.
+
+## Known limitations
+
+- **Lost webhooks.** A delivery stays in `sent` if the provider's `delivered` webhook never
+  arrives. Nothing asks the provider for the final status yet.
+- **Effective dates on old reminders.** When a recomputed effective date changes, only
+  reminders that have not been sent yet are rescheduled.
+- **Manual re-drive only.** `failed` deliveries are only retried by hand.
+- **Dates only.** Deadlines are dates, with no time of day. Bank holidays are UK only.
+
+## What I would change before production
+
+- **Reconciliation.** A periodic task that asks the provider for the status of deliveries
+  stuck in `sent`, to cover lost webhooks.
+- **Secrets.** Real secrets come from a secret manager, `DEBUG` is off, and `ALLOWED_HOSTS`
+  is set explicitly.
+- **A real provider.** Swap in a real provider, and have Redis persist to disk, or move to a
+  managed broker such as SQS.
+- **Monitoring.** Metrics and alerts on the failed-delivery rate and on queue depth, plus
+  structured logs.
+- **Data retention.** A policy for `WebhookEvent` payloads, which contain recipient data.
+
+## How I used AI tools
+
+I used Claude code to help me along the project, ask for django best practices since I needed to refresh my knowledge, and to review my code. 
+I used it heavily with the fake provider, the webhook signing and testing.
+
+## Manual test plan
+
+Everything above runs with one command and the demo data loads on its own. This is the
+manual part: a guided tour with 3 terminals and a browser. Start from a clean state so the
+results match:
+
+### 0. Start (terminal 1)
+
+```bash
+docker compose down -v
+docker compose up --build
 ```
 
-`code` is stable for clients to branch on (`validation_error`, `not_authenticated`,
-`not_found`, `throttled`, ...); `details` holds per-field messages for validation errors
-and is `null` otherwise. The webhook receiver uses the same shape for its `401`.
+Check: the `web` log shows `Created demo user "demo".` and `Created demo data for "demo".`
 
-**Pagination, throttling and no N+1.** Lists are paginated (`?page=`, 20 per page).
-Authenticated users are limited to 600 requests a minute and anonymous clients to 30,
-counted in Redis. The provider-facing endpoints (webhook receiver, fake provider) are
-exempt: limiting them would only make the provider retry. Every list and detail loads
-its related rows with `select_related`/`prefetch_related`, and a test checks that the
-number of queries for the deadline and reminder lists does not grow with the number of
-rows.
+### 1. Watch the worker (terminal 2)
 
-## Testing approach
+```bash
+docker compose logs -f worker
+```
 
-Few tests, aimed at what would hurt in production:
-- Business-day calculation, parametrized with real dates from the GOV.UK feed: the
-  Christmas 2026 case (Friday 25 to Tuesday 29, skipping the weekend and the Boxing
-  Day substitute), Easter per division, Scotland-only holidays, Northern Ireland
-  substitute days, and both sides of the 2029/2030 data horizon.
-- Holidays client: a successful download is cached and reused and the request carries
-  its timeout; connection errors, timeouts and HTTP errors fall back to the last good
-  copy; no copy at all raises; a malformed feed is rejected and never cached.
-- Fake provider: a repeated `delivery_id` returns the same message and sends nothing new;
-  a simulated failure accepts nothing and a retry can succeed; a simulated timeout still
-  accepts, so the retry gets the same message; webhook signatures match the body and
-  change if the body or timestamp is tampered with; invalid bodies are rejected; outcomes
-  are reproducible and follow the configured rates.
-- Delivery pipeline, against the real database: running the send task twice calls the
-  provider once; temporary failures (503, timeout) are retried with the same
-  `delivery_id` until sent; exhausted retries end in `failed` with the error kept; a 4xx
-  fails without retrying; a late provider answer does not undo a `delivered` set by a
-  webhook; the claim only takes pending or abandoned deliveries; the Beat scan creates
-  one delivery per due reminder however often it runs, ignores future reminders, and
-  picks up a delivery abandoned by a dead worker.
-- Webhook receiver, against the real database: a valid event moves the delivery forward
-  and is linked to it; a wrong secret, a stale timestamp, missing headers or a tampered
-  body give `401` and store nothing; an invalid body gives `400`; a duplicate event is
-  stored and applied once; out-of-order events never move a delivery backwards; the
-  provider's `delivered` overrides a `failed` recorded by our worker; an unknown delivery
-  is kept unprocessed. One integration test runs the fake provider's real webhook task
-  with its HTTP call routed into the receiver, and checks the delivery ends `delivered`.
-- API, with real token authentication: requests without a token get `401` in the
-  standard error format; the demo user created on startup can get a token and use it;
-  users only see their own matters, and another user's matter is a `404`; the Christmas
-  2026 deadline comes back with `2026-12-29` and both reminders scheduled at 09:00 UK
-  time; with no cached holiday data the deadline is saved without an effective date and
-  the background task completes it and reschedules the reminders; past due dates, a
-  recipient that does not fit its channel and out-of-range `days_before` are rejected;
-  a deadline on another user's matter is rejected as if the matter did not exist; the
-  query count of the deadline, reminder and delivery lists does not grow with the number
-  of rows.
-- Dead-letter queue: `?status=failed` lists only the user's failed deliveries with their
-  error; a delivery's detail shows the provider's events in order; retrying a failed
-  delivery sends it again with the same `delivery_id`; every other status gets `409` and
-  the provider is not called; another user's delivery can be neither seen nor retried.
+Leave it open: it shows the dispatch every 30 s, sends, retries with their countdown, and
+the webhooks.
 
-Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
-logic, the database queries and locks, the Celery tasks and their retries, which run
-eagerly) runs for real. The clock is pinned with `time-machine` where dates matter.
+### 2. Health and token (terminal 3)
 
-## Decisions made for this skeleton
+```bash
+curl -s localhost:8000/health/
 
-**Custom user model from the start.** `matters.User` (a plain `AbstractUser` subclass,
-`AUTH_USER_MODEL = "matters.User"`) replaces Django's default `auth.User`, with no extra
-fields for now. The domain here (matters, deadlines, reminders, deliveries) has no
-concept of a user at all; the only place Django's auth system is exercised is
-`/admin/`. Swapping the user model later, after real migrations exist and other tables
-may reference it, ranges from a bigger migration than it looks like to a rewrite of
-the FKs involved; doing it now, before any other migration exists, costs one file and
-one settings line. It lives in `matters` rather than a dedicated `accounts`/`users` app
-to avoid a fourth app for a model with no custom fields.
+TOKEN=$(curl -s -X POST localhost:8000/api/auth/token/ \
+  -d username=demo -d password=dev-insecure-demo-password-change-me \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['token'])")
+echo $TOKEN
+```
 
-**Poetry, non-package mode.** This is a service, not a library, so there is nothing to
-build or publish; `package-mode = false` skips the packaging metadata Poetry would
-otherwise require. `poetry.lock` is committed so the image and any local run install the
-exact same resolved versions.
+Check: `{"status": "ok"}` and a token.
 
-**Dependency pinning with `~=`.** Most dependencies use the compatible-release operator
-(for example `celery (~=5.7)`, `django (~=5.2.0)`) instead of spelled-out
-`>=x,<y` ranges. It expresses the same intent (take patch/minor fixes, never jump a
-breaking major or minor) in less text. Five packages
-(`djangorestframework`, `psycopg`, `requests`, `mypy`, `django-stubs`)
-keep an explicit `>=a.b.c,<next-major` range instead, because their current minimum has
-a patch component that `~=` cannot express without also narrowing the upper bound
-further than intended.
+### 3. Seeded deadlines (browser)
 
-**PostgreSQL from the start, no SQLite.** The target deployment is Postgres (needed for
-`select_for_update(skip_locked=True)` claims later on), so the skeleton already points
-at it through `psycopg[binary]` (psycopg 3, which Django 5.2 supports natively) instead
-of deferring that switch to a later commit.
+Open http://localhost:8000/admin/matters/deadline/ and log in as `demo` /
+`dev-insecure-demo-password-change-me`.
 
-**Settings read from plain `os.environ`, no extra settings library.** `django-environ`
-or `python-decouple` would add a dependency to parse what is, here, a handful of
-strings with sensible defaults (`DJANGO_SECRET_KEY`, `DJANGO_DEBUG`,
-`DJANGO_ALLOWED_HOSTS`, the `POSTGRES_*` and `REDIS_URL` variables). `os.environ.get`
-with a default argument covers it.
+Check: the effective dates from [the table above](#data-it-loads-and-creates). TM-DEMO-003
+and TM-DEMO-004 have the same due date but different results: Easter Monday is a bank
+holiday in England and Wales, not in Scotland. TM-DEMO-005 is flagged unverified.
 
-**Celery without a result backend.** `config/celery.py` wires the Celery app to Django
-settings and autodiscovers `tasks.py` per app, and `CELERY_BROKER_URL` points at Redis.
-There is deliberately no result backend: delivery tasks are fire-and-forget and their
-outcome is recorded in the `Delivery` model, not in a Celery result store, so a result
-backend would be a piece with no reader.
+![admin-matters-deadline](docs/admin-matters-deadline.png)
 
-**A dependency worth calling out: `packaging`.** `kombu` (Celery's transport layer)
-imports `packaging.version.Version` when the Redis transport loads, but does not declare
-`packaging` as one of its own dependencies. It was only present by accident, pulled in
-transitively by the dev tools (ruff/mypy). `poetry install --no-root --only main` (the
-command the Dockerfile uses) does not install dev-only dependencies, so `worker` and
-`beat` crashed with `ModuleNotFoundError: No module named 'packaging'` the first time
-they tried to connect to Redis. Fixed by adding `packaging` explicitly as a main
-dependency.
+### 4. Delivery pipeline (browser, about a minute after startup)
 
-**`/health/` checks the real dependencies, not just "the process is up".** It runs
-`SELECT 1` against the default database connection and a `PING` against Redis, returning
-503 if either fails. That is also what the `web` service's Docker healthcheck polls.
+Open http://localhost:8000/admin/notifications/delivery/
 
-**Dockerfile: multi-stage, non-root user, gunicorn.** The builder stage installs Poetry
-and resolves dependencies into an in-project virtualenv; the final stage copies only that
-virtualenv and the application code, and runs as an unprivileged `appuser`. The image's
-default command is `gunicorn config.wsgi:application`; `manage.py runserver` is a
-development server and is not meant to run as the main process of a container.
+Check:
+- The 2 TM-DEMO-002 deliveries are `delivered`.
 
-**gunicorn with 3 workers and 4 threads each.** With gunicorn's default of a single
-sync worker, one simulated provider timeout (a request sleeping inside `web`) would
-block the whole API for its duration. Threads fit here because the work is I/O-bound.
+![admin-notifications-delivery](docs/admin-notifications-delivery.png)
 
-**Separate `test` and `runtime` targets.** The `test` target adds the dev dependencies
-(pytest, ruff, mypy) on top of the main ones; the `runtime` target never contains them.
-`runtime` is the last stage, which makes it the default build target, and compose also
-names it explicitly for `web`, `worker` and `beat`. One trade-off: `tests/` is in the
-build context for the `test` target, so its files are also copied into the runtime
-image. They are small and never executed there; keeping a single `COPY . .` was
-preferred over maintaining a second list of paths.
+- Opening one shows, inline at the bottom, its 2 webhook events (`sent` and `delivered`)
+  with their payloads. The links lead from Delivery to Reminder, Deadline and Matter.
 
-**compose.yaml needs no `.env` file to exist.** Every variable is interpolated as
-`${VAR:-default}` directly in `compose.yaml`, so `docker compose up --build` works with
-zero setup. `.env.example` documents the variables available to override, and
-`.env.example` is, by contents, also the right starting point if a real `.env` is ever
-needed on a given machine (compose picks it up automatically if you create it; it is
-intentionally not committed since `.env` is for local overrides, not shared defaults).
-The `web`, `worker` and `beat` services share one environment block through a YAML
-anchor (`x-django-env`) instead of repeating the same variables three times.
+![admin-notifications-delivery-details](docs/admin-notifications-delivery-details.png)
 
-**Postgres volume mounted at `/var/lib/postgresql`, not `.../data`.** Starting with the
-Postgres 18 image, the official entrypoint stores data under a major-version-specific
-subdirectory and expects the volume mounted one level up, at `/var/lib/postgresql`;
-mounting directly at `/var/lib/postgresql/data` (the pattern used by older Postgres
-images) makes the container refuse to start.
+- A delivery with 2 or more attempts hit a fake provider failure or timeout; terminal 2
+  shows the retry.
+- With the admin session open, http://localhost:8000/api/deliveries/ shows the same data
+  in the browsable API.
 
-**`.dockerignore` as an allowlist, not a blocklist.** It starts with `*` (ignore
-everything) and then un-ignores only what the running service needs
-(`manage.py`, `pyproject.toml`, `poetry.lock`, `config`, `matters`, `notifications`,
-`fake_provider`, `tests`). Anything added to the repo later that is not explicitly allowed stays
-out of the build context and the image by default, which also means local planning
-material kept in the repo (for example `CONTEXT.md` or `claude_context/`) never needs to
-be named in `.dockerignore` to be excluded, nor does it need to live outside the project
-directory.
+### 5. Create a deadline (terminal 3)
 
-## Status
+```bash
+curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"matter": 1, "due_date": "2027-12-25", "reminders": [
+        {"days_before": 7, "channel": "email", "recipient": "paralegal@example.com"},
+        {"days_before": 1, "channel": "sms", "recipient": "+447700900123"}]}' | python3 -m json.tool
+```
 
-Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
-the data model with its migrations and admin registration, the business-day
-calculation, the GOV.UK holidays client, the fake messaging provider, the delivery
-pipeline (Beat scan, claim, send task with retries), the signed webhook receiver, and
-the API for matters, deadlines, reminders and deliveries (token auth, per-user data,
-one error format, pagination, throttling, manual retry of failed deliveries), and their
-tests (runnable locally or in Docker). A reminder created through the API goes end to
-end to `delivered`. Not done yet: the manual test plan and example requests.
+Check: `effective_due_date` is `2027-12-29` (Saturday, Sunday and the two substitute days
+skipped), reminders at `2027-12-22T09:00:00Z` and `2027-12-28T09:00:00Z`, and
+`delivery_status` `null` because they are not due yet.
+
+### 6. Validation and error format
+
+```bash
+curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"matter": 1, "due_date": "2020-01-01"}'; echo
+curl -s localhost:8000/api/matters/9999/ -H "Authorization: Token $TOKEN"; echo
+curl -s localhost:8000/api/matters/; echo
+```
+
+Check: 3 errors with the same shape `{"error": {"code", "message", "details"}}`:
+`validation_error` with the detail on `due_date`, then `not_found`, then
+`not_authenticated`.
+
+### 7. Unsigned webhook
+
+```bash
+curl -s -X POST localhost:8000/webhooks/provider/ -H 'Content-Type: application/json' -d '{}'; echo
+```
+
+Check: `invalid_signature` (401).
+
+### 8. Worker down
+
+```bash
+docker compose stop worker
+
+DEADLINE=$(curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"matter\": 2, \"due_date\": \"$(date +%F)\", \"reminders\": [
+        {\"days_before\": 7, \"channel\": \"email\", \"recipient\": \"a@example.com\"}]}" \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
+
+# wait about 40 s
+curl -s "localhost:8000/api/reminders/?deadline=$DEADLINE" -H "Authorization: Token $TOKEN" | python3 -m json.tool
+```
+
+Check: `delivery_status` is still `null`. Beat keeps queueing the dispatch in Redis, but
+nothing runs it.
+
+```bash
+docker compose start worker
+# wait about 45 s, then run the same GET again
+```
+
+Check: `delivered`, and only one new delivery in the admin. Nothing was lost or sent twice.
+Restart `docker compose logs -f worker` in terminal 2, since it stops with the worker.
+
+### 9. A provider that always fails
+
+```bash
+FAKE_PROVIDER_FAILURE_RATE=1 docker compose up -d web
+
+curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"matter\": 3, \"due_date\": \"$(date +%F)\", \"reminders\": [
+        {\"days_before\": 7, \"channel\": \"email\", \"recipient\": \"b@example.com\"}]}" > /dev/null
+
+# terminal 2 shows the retries with a growing backoff; wait 2 to 3 minutes
+curl -s "localhost:8000/api/deliveries/?status=failed" -H "Authorization: Token $TOKEN" | python3 -m json.tool
+```
+
+Check: one `failed` delivery with `attempts` 6 and `last_error` `Provider returned 503`.
+
+### 10. Manual re-drive
+
+```bash
+docker compose up -d web   # back to the default failure rate
+
+FAILED=$(curl -s "localhost:8000/api/deliveries/?status=failed" -H "Authorization: Token $TOKEN" \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['results'][0]['id'])")
+curl -s -w "\n%{http_code}\n" -X POST localhost:8000/api/deliveries/$FAILED/retry/ -H "Authorization: Token $TOKEN"
+
+# wait about 30 s
+curl -s localhost:8000/api/deliveries/$FAILED/ -H "Authorization: Token $TOKEN" | python3 -m json.tool
+curl -s -X POST localhost:8000/api/deliveries/$FAILED/retry/ -H "Authorization: Token $TOKEN"; echo
+```
+
+Check: the first retry returns 202 with status `pending`. The delivery then reaches
+`delivered`, with 7 attempts and its webhook events (a default-rate failure can add a retry
+or two). The second retry returns 409 `conflict`.

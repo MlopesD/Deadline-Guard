@@ -29,6 +29,7 @@ urlpatterns = [
     path('health/', health_view, name='health'),
     path('api/auth/token/', ThrottledObtainAuthToken.as_view(), name='api-token'),
     path('api/', include(api_router.urls)),
+    path('api-auth/', include('rest_framework.urls')),
     path('fake-provider/', include('fake_provider.urls')),
     path('', include('notifications.api.urls')),
 ]

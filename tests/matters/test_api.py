@@ -119,6 +119,19 @@ def test_demo_user_created_on_startup_can_get_a_token_and_use_the_api(settings: 
     assert matters_response.status_code == 200
 
 
+def test_user_logged_in_to_the_admin_can_browse_the_api(user: User) -> None:
+    client = APIClient()
+    client.force_login(user)
+
+    response = client.get(
+        '/api/matters/',
+        HTTP_ACCEPT='text/html',
+    )
+
+    assert response.status_code == 200
+    assert response['Content-Type'].startswith('text/html')
+
+
 def test_users_only_see_their_own_matters(
     api_client: APIClient,
     user: User,

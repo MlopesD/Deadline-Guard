@@ -50,7 +50,7 @@ services:
       context: .
       target: runtime
     environment: *django-env
-    command: sh -c "python manage.py migrate --noinput && python manage.py ensure_demo_user && gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --threads 4"
+    command: sh -c "python manage.py migrate --noinput && python manage.py ensure_demo_user && python manage.py seed_demo_data && gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --threads 4"
     ports:
       - "8000:8000"
     depends_on:
