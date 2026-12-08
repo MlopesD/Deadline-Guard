@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.db import models
 
@@ -17,6 +18,11 @@ class Division(models.TextChoices):
 class Matter(models.Model):
     """A case or file that owns deadlines; its division decides which bank holidays apply."""
 
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='matters',
+    )
     title = models.CharField(max_length=255)
     reference = models.CharField(max_length=64, unique=True)
     division = models.CharField(max_length=32, choices=Division.choices)

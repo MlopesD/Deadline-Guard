@@ -6,8 +6,8 @@ reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
 (project layout, Poetry, Docker, Celery wiring), the data model, the business-day
 calculation, the bank holidays client, the fake messaging provider, the delivery
-pipeline and the webhook receiver, and will grow to cover the API and the manual test
-plan as those pieces land.
+pipeline, the webhook receiver and the API, and will grow to cover the deliveries
+endpoints and the manual test plan as those pieces land.
 
 ## Running it
 
@@ -18,8 +18,8 @@ docker compose up --build
 ```
 
 This starts 5 services: `db` (PostgreSQL), `redis`, `web` (Django + DRF via gunicorn),
-`worker` (Celery worker) and `beat` (Celery beat). `web` runs database migrations on
-startup before serving. Once it reports healthy:
+`worker` (Celery worker) and `beat` (Celery beat). `web` runs database migrations and
+creates a demo user on startup before serving. Once it reports healthy:
 
 ```bash
 curl http://localhost:8000/health/
@@ -28,6 +28,28 @@ curl http://localhost:8000/health/
 returns `{"status": "ok"}` after checking both the database and Redis. All services
 work with the built-in defaults; see `.env.example` for the variables you can override
 by copying it to `.env`.
+
+A quick tour of the API with the demo user (`demo` /
+`dev-insecure-demo-password-change-me`, also valid for `/admin/`):
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/api/auth/token/ \
+  -d username=demo -d password=dev-insecure-demo-password-change-me \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['token'])")
+
+curl -s -X POST localhost:8000/api/matters/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"reference": "TM-2026-001", "title": "Trademark renewal", "division": "england-and-wales"}'
+
+curl -s -X POST localhost:8000/api/deadlines/ -H "Authorization: Token $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"matter": 1, "due_date": "2026-12-25",
+       "reminders": [{"days_before": 7, "channel": "email", "recipient": "paralegal@example.com"}]}'
+```
+
+The deadline comes back with `effective_due_date` `2026-12-29` (Christmas Day, the
+weekend and the Boxing Day substitute skipped) and a reminder scheduled for
+`2026-12-22T09:00:00Z`.
 
 ## Running the tests
 
@@ -58,10 +80,12 @@ Django's in-memory cache and Celery tasks run eagerly, all in `tests/conftest.py
 ## Project layout
 
 ```
-config/              Django project settings, URLs, WSGI/ASGI, Celery app, /health/
+config/              Settings, URLs, Celery app, /health/, API error handler
 matters/             Matters and deadlines
-matters/services/    Business-day calculation and GOV.UK bank holidays client
+matters/api/         Matter and deadline endpoints
+matters/services/    Business-day calculation, GOV.UK bank holidays client, deadline creation
 notifications/       Reminders, deliveries, provider integration, webhooks
+notifications/api/   Reminder endpoints and the provider webhook receiver
 fake_provider/       Sandbox messaging provider (fails/times out on purpose, signs webhooks)
 tests/               pytest suite, plus a snapshot of the GOV.UK feed in tests/fixtures/
 ```
@@ -72,11 +96,12 @@ enough that the extra nesting would not pay for itself.
 ## Data model
 
 ```
-matters:        Matter 1--* Deadline
+matters:        User 1--* Matter 1--* Deadline
 notifications:  Deadline 1--* Reminder 1--1 Delivery 1--* WebhookEvent
 ```
 
-- **Matter**: a case or file. `reference` is unique; `division` is one of
+- **Matter**: a case or file, owned by one user, who is the only one who can see it and
+  everything under it. `reference` is unique; `division` is one of
   `england-and-wales`, `scotland`, `northern-ireland`, the exact keys of the GOV.UK
   bank holidays feed, so it picks which holiday calendar applies.
 - **Deadline**: `due_date` is the date as entered; `effective_due_date` is the same
@@ -84,7 +109,9 @@ notifications:  Deadline 1--* Reminder 1--1 Delivery 1--* WebhookEvent
   It is nullable so a deadline can still be stored while the holiday feed is
   unavailable, and `is_unverified` marks dates beyond the feed's horizon (GOV.UK only
   publishes a few years ahead).
-- **Reminder**: when to notify, through which channel, and to whom.
+- **Reminder**: when to notify, through which channel, and to whom. `days_before` is
+  kept next to `scheduled_at` so the reminder can be rescheduled if the effective due
+  date changes.
 - **Delivery**: the send job for one reminder, and the equivalent of a job-tracking
   table (`status`, `attempts`, `last_error`, `claimed_at`). See below.
 - **WebhookEvent**: every delivery-status callback received from the provider, stored
@@ -159,6 +186,15 @@ all" case, but GOV.UK adds holidays at short notice (the 2022 Platinum Jubilee, 
 2022 State Funeral, the 2026 World Cup holiday in Scotland). A copy shipped with the code
 silently ages, and a wrong deadline is worse than one visibly marked as not computed
 yet. The snapshot in `tests/fixtures/` is test data only.
+
+**The API request never calls GOV.UK.** Creating a deadline reads the holiday data from
+the cache only (fresh or last good copy). If nothing is cached, the deadline is saved
+with an empty `effective_due_date`, its reminders are scheduled from the original due
+date, and the request queues `refresh_effective_due_dates`. That task downloads the feed
+(retrying with backoff while GOV.UK is down), computes the missing dates and reschedules
+the reminders that have not been sent. The same task runs when a worker starts, so the
+cache is warm before the first request, and daily through Beat, which also re-checks
+`is_unverified` deadlines in case GOV.UK has published another year.
 
 ## Fake messaging provider
 
@@ -281,6 +317,55 @@ The receiver implements the provider's documented scheme; the sandbox app would 
 exist in production. A test signs with the fake provider's code and verifies with the
 receiver's, so the two cannot drift apart.
 
+## API
+
+All endpoints are under `/api/`, JSON in and out.
+
+| Method and path | What it does |
+|---|---|
+| `POST /api/auth/token/` | Exchange `username` and `password` for a token |
+| `GET, POST /api/matters/` | List or create your matters |
+| `GET /api/matters/{id}/` | A matter with its deadlines |
+| `GET, POST /api/deadlines/` | List (`?matter=<id>`) or create deadlines, with their reminders |
+| `GET /api/deadlines/{id}/` | A deadline with its reminders and their delivery status |
+| `GET /api/reminders/` | List reminders (`?deadline=<id>`) with their delivery status |
+
+**Authentication: DRF tokens.** Every endpoint except the token one requires
+`Authorization: Token <key>`. Tokens over Basic auth so the password is sent once, not on
+every request. The token endpoint keeps the anonymous rate limit (DRF's built-in view
+disables it), so passwords cannot be guessed at full speed.
+
+**Each user only sees their own data.** Querysets are filtered by the owner of the
+matter, so another user's matter, deadline or reminder is a `404`, not a `403`, and
+creating a deadline on another user's matter fails with the same error as a matter id
+that does not exist. Neither response reveals that the object exists.
+
+**Creating a deadline creates its reminders.** The body takes `matter`, `due_date` (today
+or later) and up to 10 `reminders`, each `{days_before, channel, recipient}`. A reminder
+is scheduled at 09:00 UK time `days_before` days before the effective due date, which is
+09:00 UTC in winter and 08:00 UTC in summer. The recipient is checked against the
+channel: an email address for email, an international (E.164) number for SMS. A reminder
+whose time has already passed is sent on the next Beat run rather than rejected: for a
+legal deadline, late is better than never.
+
+**One error format.** A custom DRF exception handler turns every error into:
+
+```json
+{"error": {"code": "validation_error", "message": "Invalid input.", "details": {"due_date": ["Due date cannot be in the past."]}}}
+```
+
+`code` is stable for clients to branch on (`validation_error`, `not_authenticated`,
+`not_found`, `throttled`, ...); `details` holds per-field messages for validation errors
+and is `null` otherwise. The webhook receiver uses the same shape for its `401`.
+
+**Pagination, throttling and no N+1.** Lists are paginated (`?page=`, 20 per page).
+Authenticated users are limited to 600 requests a minute and anonymous clients to 30,
+counted in Redis. The provider-facing endpoints (webhook receiver, fake provider) are
+exempt: limiting them would only make the provider retry. Every list and detail loads
+its related rows with `select_related`/`prefetch_related`, and a test checks that the
+number of queries for the deadline and reminder lists does not grow with the number of
+rows.
+
 ## Testing approach
 
 Few tests, aimed at what would hurt in production:
@@ -311,9 +396,19 @@ Few tests, aimed at what would hurt in production:
   is kept unprocessed. One integration test runs the fake provider's real webhook task
   with its HTTP call routed into the receiver, and checks the delivery ends `delivered`.
 
+- API, with real token authentication: requests without a token get `401` in the
+  standard error format; the demo user created on startup can get a token and use it;
+  users only see their own matters, and another user's matter is a `404`; the Christmas
+  2026 deadline comes back with `2026-12-29` and both reminders scheduled at 09:00 UK
+  time; with no cached holiday data the deadline is saved without an effective date and
+  the background task completes it and reschedules the reminders; past due dates, a
+  recipient that does not fit its channel and out-of-range `days_before` are rejected;
+  a deadline on another user's matter is rejected as if the matter did not exist; the
+  query count of the deadline and reminder lists does not grow with the number of rows.
+
 Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
 logic, the database queries and locks, the Celery tasks and their retries, which run
-eagerly) runs for real.
+eagerly) runs for real. The clock is pinned with `time-machine` where dates matter.
 
 ## Decisions made for this skeleton
 
@@ -419,5 +514,8 @@ Done: Django project, Docker/compose, env-based settings, Celery wiring, `/healt
 the data model with its migrations and admin registration, the business-day
 calculation, the GOV.UK holidays client, the fake messaging provider, the delivery
 pipeline (Beat scan, claim, send task with retries), the signed webhook receiver, and
-their tests (runnable locally or in Docker). Deliveries now go end to end from
-`pending` to `delivered`. Not done yet: the API, which is the next commit.
+the API for matters, deadlines and reminders (token auth, per-user data, one error
+format, pagination, throttling), and their tests (runnable locally or in Docker). A
+reminder created through the API goes end to end to `delivered`. Not done yet: the
+deliveries endpoints (list, and retry of failed deliveries), the manual test plan and
+example requests.

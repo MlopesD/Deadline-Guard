@@ -3,6 +3,8 @@ from django.conf import settings
 from django.db import Error as DjangoDBError
 from django.db import connection
 from django.http import HttpRequest, JsonResponse
+from rest_framework.authtoken.views import ObtainAuthToken
+from rest_framework.throttling import AnonRateThrottle
 
 
 def health_view(request: HttpRequest) -> JsonResponse:
@@ -30,3 +32,13 @@ def health_view(request: HttpRequest) -> JsonResponse:
         )
 
     return JsonResponse({'status': 'ok'})
+
+
+class ThrottledObtainAuthToken(ObtainAuthToken):
+    """Exchange a username and password for an API token.
+
+    DRF's ObtainAuthToken disables throttling; this endpoint takes passwords, so it keeps the anonymous rate limit
+    to slow down guessing.
+    """
+
+    throttle_classes = [AnonRateThrottle]

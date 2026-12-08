@@ -1,14 +1,24 @@
 import logging
 
 from django.conf import settings
+from django.db.models import QuerySet
 from django.utils import timezone
-from rest_framework import status
+from rest_framework import (
+    mixins,
+    status,
+    viewsets,
+)
 from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from notifications.api.serializers import ProviderStatusEventSerializer
+from config.api_params import id_query_param
+from notifications.api.serializers import (
+    ProviderStatusEventSerializer,
+    ReminderSerializer,
+)
+from notifications.models import Reminder
 from notifications.services.webhooks import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
@@ -28,6 +38,8 @@ class ProviderWebhookView(APIView):
 
     authentication_classes = []
     permission_classes = [AllowAny]
+    # Provider traffic, not user traffic: limiting it would only make the provider retry.
+    throttle_classes = []
 
     def post(self, request: Request) -> Response:
         """Verify, deduplicate and apply one status event.
@@ -53,7 +65,13 @@ class ProviderWebhookView(APIView):
         except InvalidSignatureError as exc:
             logger.warning('Rejected provider webhook: %s', exc)
             return Response(
-                {'detail': 'Invalid signature.'},
+                {
+                    'error': {
+                        'code': 'invalid_signature',
+                        'message': 'Invalid signature.',
+                        'details': None,
+                    },
+                },
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
@@ -72,3 +90,33 @@ class ProviderWebhookView(APIView):
             {'result': result},
             status=status.HTTP_200_OK,
         )
+
+
+class ReminderViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Read the reminders of the requesting user's deadlines; filter the list with ?deadline=<id>."""
+
+    serializer_class = ReminderSerializer
+
+    def get_queryset(self) -> QuerySet[Reminder]:
+        """The user's reminders with their deliveries, in one query.
+
+        Returns:
+            Reminders on matters owned by the requesting user, soonest first.
+            reminders: <QuerySet [<Reminder: email to paralegal@example.com at 2026-12-22 09:00:00+00:00>]>
+        """
+        reminders = (
+            Reminder.objects.filter(deadline__matter__owner_id=self.request.user.pk)
+            .select_related('delivery')
+            .order_by('scheduled_at', 'id')
+        )
+        deadline_id = id_query_param(
+            request=self.request,
+            param_name='deadline',
+        )
+        if deadline_id:
+            reminders = reminders.filter(deadline_id=deadline_id)
+        return reminders

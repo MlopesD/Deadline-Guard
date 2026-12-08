@@ -8,6 +8,7 @@ from matters.models import (
     Deadline,
     Division,
     Matter,
+    User,
 )
 from notifications.models import (
     Channel,
@@ -16,12 +17,23 @@ from notifications.models import (
 )
 
 
+class UserFactory(DjangoModelFactory[User]):
+    """A user with a unique username and the password "password"."""
+
+    class Meta:
+        model = User
+
+    username = factory.Sequence(lambda number: f'user{number}')
+    password = factory.django.Password('password')
+
+
 class MatterFactory(DjangoModelFactory[Matter]):
     """A matter in England and Wales with a unique reference."""
 
     class Meta:
         model = Matter
 
+    owner = factory.SubFactory(UserFactory)
     title = factory.Sequence(lambda number: f'Trademark renewal {number}')
     reference = factory.Sequence(lambda number: f'TM-{number:05d}')
     division = Division.ENGLAND_AND_WALES
@@ -46,6 +58,7 @@ class ReminderFactory(DjangoModelFactory[Reminder]):
         model = Reminder
 
     deadline = factory.SubFactory(DeadlineFactory)
+    days_before = 7
     scheduled_at = factory.LazyFunction(lambda: timezone.now() - datetime.timedelta(minutes=1))
     channel = Channel.EMAIL
     recipient = 'paralegal@example.com'

@@ -204,3 +204,35 @@ def get_holiday_calendar(division: str) -> HolidayCalendar:
         payload=load_bank_holidays(),
         division=division,
     )
+
+
+def get_cached_holiday_calendar(division: str) -> HolidayCalendar | None:
+    """Return the bank holidays of one division from the cache only, never calling GOV.UK.
+
+    For the request path: an API request must not wait on an external service. When nothing is cached, the caller
+    stores the deadline without an effective date and leaves the download to a background task.
+
+    Args:
+        division: Division key, for example "england-and-wales".
+
+    Returns:
+        The division's holiday dates from the fresh or the last good copy, or None if neither is cached.
+        holiday_calendar: HolidayCalendar(
+            holidays=frozenset(
+                {
+                    datetime.date(2026, 12, 25),
+                    datetime.date(2026, 12, 28),
+                    ...,
+                }
+            ),
+            last_covered_year=2029,
+        )
+    """
+    cached = redis_cache.get_many(keys=[FRESH_CACHE_KEY, LAST_GOOD_CACHE_KEY])
+    payload: BankHolidaysPayload | None = cached.get(FRESH_CACHE_KEY) or cached.get(LAST_GOOD_CACHE_KEY)
+    if not payload:
+        return None
+    return parse_division(
+        payload=payload,
+        division=division,
+    )

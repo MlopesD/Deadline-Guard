@@ -47,6 +47,8 @@ class SendMessageView(APIView):
 
     authentication_classes = []
     permission_classes = [AllowAny]
+    # The sandbox simulates its own failures; API throttling would add 429s nobody configured.
+    throttle_classes = []
 
     def post(self, request: Request) -> Response:
         """Accept a message, or simulate a failure or a timeout.

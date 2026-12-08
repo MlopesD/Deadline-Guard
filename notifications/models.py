@@ -30,6 +30,7 @@ class Reminder(models.Model):
         on_delete=models.CASCADE,
         related_name='reminders',
     )
+    days_before = models.PositiveSmallIntegerField()
     scheduled_at = models.DateTimeField()
     channel = models.CharField(max_length=16, choices=Channel.choices)
     recipient = models.CharField(max_length=255)

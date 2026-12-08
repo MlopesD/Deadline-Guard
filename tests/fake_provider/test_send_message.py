@@ -236,7 +236,7 @@ def test_invalid_message_is_rejected(
     )
 
     assert response.status_code == 400
-    assert field in response.json()
+    assert field in response.json()['error']['details']
     webhook_post.assert_not_called()
 
 

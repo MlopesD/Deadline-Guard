@@ -39,6 +39,7 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'rest_framework.authtoken',
     'matters',
     'notifications',
     'fake_provider',
@@ -108,7 +109,38 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'notifications.tasks.dispatch_due_reminders',
         'schedule': 30.0,
     },
+    'refresh-effective-due-dates': {
+        'task': 'matters.tasks.refresh_effective_due_dates',
+        'schedule': 24 * 60 * 60.0,
+    },
 }
+
+
+# REST API
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework.authentication.TokenAuthentication',
+    ],
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'PAGE_SIZE': 20,
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '30/minute',
+        'user': '600/minute',
+    },
+    'EXCEPTION_HANDLER': 'config.api_errors.api_exception_handler',
+}
+
+# Created on startup by the ensure_demo_user command, so the API can be tried with no manual setup.
+DEMO_USERNAME = os.environ.get('DEMO_USERNAME', 'demo')
+DEMO_PASSWORD = os.environ.get('DEMO_PASSWORD', 'dev-insecure-demo-password-change-me')
 
 CACHES = {
     'default': {

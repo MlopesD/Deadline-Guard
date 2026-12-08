@@ -14,7 +14,7 @@ admin.site.register(User, UserAdmin)
 class MatterAdmin(admin.ModelAdmin):
     """Admin listing for matters."""
 
-    list_display = ['reference', 'title', 'division', 'created_at']
+    list_display = ['reference', 'title', 'division', 'owner', 'created_at']
 
 
 @admin.register(Deadline)

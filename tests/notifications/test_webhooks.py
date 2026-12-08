@@ -217,7 +217,7 @@ def test_invalid_event_body_is_rejected(client: Client) -> None:
     )
 
     assert response.status_code == 400
-    assert 'status' in response.json()
+    assert 'status' in response.json()['error']['details']
 
 
 def test_duplicate_event_is_recorded_and_applied_once(client: Client) -> None:
