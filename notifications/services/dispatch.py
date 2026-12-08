@@ -233,3 +233,26 @@ def attempt_delivery(
         updated_at=timezone.now(),
     )
     return AttemptResult.SENT
+
+
+def redrive_failed_delivery(delivery_pk: int) -> bool:
+    """Move a failed delivery back to pending so it is sent again; the caller queues the send task.
+
+    Safe to repeat: the delivery keeps its delivery_id, so if the provider did accept an earlier attempt it returns
+    the same message instead of sending a second one. attempts keeps counting across redrives, as history.
+
+    Args:
+        delivery_pk: Delivery to send again.
+
+    Returns:
+        True if the delivery was failed and is now pending, False if it was in any other status.
+        redriven: True
+    """
+    updated = Delivery.objects.filter(
+        pk=delivery_pk,
+        status=DeliveryStatus.FAILED,
+    ).update(
+        status=DeliveryStatus.PENDING,
+        updated_at=timezone.now(),
+    )
+    return bool(updated)

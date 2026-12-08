@@ -13,12 +13,16 @@ from matters.api.views import (
     DeadlineViewSet,
     MatterViewSet,
 )
-from notifications.api.views import ReminderViewSet
+from notifications.api.views import (
+    DeliveryViewSet,
+    ReminderViewSet,
+)
 
 api_router = DefaultRouter()
 api_router.register('matters', MatterViewSet, basename='matter')
 api_router.register('deadlines', DeadlineViewSet, basename='deadline')
 api_router.register('reminders', ReminderViewSet, basename='reminder')
+api_router.register('deliveries', DeliveryViewSet, basename='delivery')
 
 urlpatterns = [
     path('admin/', admin.site.urls),

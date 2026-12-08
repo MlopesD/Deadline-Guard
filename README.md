@@ -6,8 +6,8 @@ reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
 (project layout, Poetry, Docker, Celery wiring), the data model, the business-day
 calculation, the bank holidays client, the fake messaging provider, the delivery
-pipeline, the webhook receiver and the API, and will grow to cover the deliveries
-endpoints and the manual test plan as those pieces land.
+pipeline, the webhook receiver and the API, and will grow to cover the manual test plan
+and example requests.
 
 ## Running it
 
@@ -272,9 +272,19 @@ The pipeline does not try to prevent duplicate runs; it makes them harmless.
 
 **The `Delivery` table is the dead-letter queue.** Celery over Redis has no native DLQ. A
 delivery that runs out of retries stays in the table as `failed`, with `attempts` and
-`last_error`, filterable in the admin; it is durable (Postgres, not Redis) and can be
-re-driven by setting it back to `pending`, safely, because the provider deduplicates by
-`delivery_id`.
+`last_error`. It is durable (Postgres, not Redis), listed by `GET
+/api/deliveries/?status=failed` and in the admin, and re-driven by `POST
+/api/deliveries/{id}/retry/`, which moves it back to `pending` and queues a new send task
+with a fresh set of retries. That is safe because the delivery keeps its `delivery_id`: if
+the provider did accept an earlier attempt, it returns the same message instead of
+sending a second one.
+
+**Re-driving is manual on purpose.** A delivery fails for good either on a `4xx` (a
+recipient or message the provider rejects, which would fail again on every retry) or
+after an outage longer than the retry window. Retrying all of them automatically would
+loop on the first kind and could send reminders for deadlines that have already passed.
+As with an SQS dead-letter queue, a person looks at the error and decides; in production
+the number of `failed` deliveries would also raise an alert.
 
 **The provider is a `Protocol`.** `notifications/providers/base.py` defines
 `MessagingProvider.send(OutgoingMessage) -> SendResult` and two errors (temporary,
@@ -329,6 +339,9 @@ All endpoints are under `/api/`, JSON in and out.
 | `GET, POST /api/deadlines/` | List (`?matter=<id>`) or create deadlines, with their reminders |
 | `GET /api/deadlines/{id}/` | A deadline with its reminders and their delivery status |
 | `GET /api/reminders/` | List reminders (`?deadline=<id>`) with their delivery status |
+| `GET /api/deliveries/` | List deliveries (`?status=`, `?reminder=<id>`) with attempts, last error and provider events |
+| `GET /api/deliveries/{id}/` | A delivery with its full history |
+| `POST /api/deliveries/{id}/retry/` | Send a `failed` delivery again (`202`); any other status is a `409` |
 
 **Authentication: DRF tokens.** Every endpoint except the token one requires
 `Authorization: Token <key>`. Tokens over Basic auth so the password is sent once, not on
@@ -395,7 +408,6 @@ Few tests, aimed at what would hurt in production:
   provider's `delivered` overrides a `failed` recorded by our worker; an unknown delivery
   is kept unprocessed. One integration test runs the fake provider's real webhook task
   with its HTTP call routed into the receiver, and checks the delivery ends `delivered`.
-
 - API, with real token authentication: requests without a token get `401` in the
   standard error format; the demo user created on startup can get a token and use it;
   users only see their own matters, and another user's matter is a `404`; the Christmas
@@ -404,7 +416,12 @@ Few tests, aimed at what would hurt in production:
   the background task completes it and reschedules the reminders; past due dates, a
   recipient that does not fit its channel and out-of-range `days_before` are rejected;
   a deadline on another user's matter is rejected as if the matter did not exist; the
-  query count of the deadline and reminder lists does not grow with the number of rows.
+  query count of the deadline, reminder and delivery lists does not grow with the number
+  of rows.
+- Dead-letter queue: `?status=failed` lists only the user's failed deliveries with their
+  error; a delivery's detail shows the provider's events in order; retrying a failed
+  delivery sends it again with the same `delivery_id`; every other status gets `409` and
+  the provider is not called; another user's delivery can be neither seen nor retried.
 
 Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
 logic, the database queries and locks, the Celery tasks and their retries, which run
@@ -514,8 +531,7 @@ Done: Django project, Docker/compose, env-based settings, Celery wiring, `/healt
 the data model with its migrations and admin registration, the business-day
 calculation, the GOV.UK holidays client, the fake messaging provider, the delivery
 pipeline (Beat scan, claim, send task with retries), the signed webhook receiver, and
-the API for matters, deadlines and reminders (token auth, per-user data, one error
-format, pagination, throttling), and their tests (runnable locally or in Docker). A
-reminder created through the API goes end to end to `delivered`. Not done yet: the
-deliveries endpoints (list, and retry of failed deliveries), the manual test plan and
-example requests.
+the API for matters, deadlines, reminders and deliveries (token auth, per-user data,
+one error format, pagination, throttling, manual retry of failed deliveries), and their
+tests (runnable locally or in Docker). A reminder created through the API goes end to
+end to `delivered`. Not done yet: the manual test plan and example requests.

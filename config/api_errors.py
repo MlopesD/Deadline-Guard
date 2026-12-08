@@ -7,6 +7,14 @@ from rest_framework.response import Response
 from rest_framework.views import exception_handler
 
 
+class Conflict(exceptions.APIException):
+    """The request is valid but the resource is not in a state that allows it."""
+
+    status_code = 409
+    default_code = 'conflict'
+    default_detail = 'The resource is not in a state that allows this action.'
+
+
 def api_exception_handler(
     exc: Exception,
     context: dict[str, Any],

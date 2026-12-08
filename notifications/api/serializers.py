@@ -7,8 +7,10 @@ from rest_framework import serializers
 
 from notifications.models import (
     Channel,
+    Delivery,
     DeliveryStatus,
     Reminder,
+    WebhookEvent,
 )
 
 PHONE_NUMBER = re.compile(r'^\+[1-9]\d{6,14}$')
@@ -86,3 +88,36 @@ class ReminderSerializer(serializers.ModelSerializer):
         # A missing reverse one-to-one raises RelatedObjectDoesNotExist, which is an AttributeError.
         delivery = getattr(reminder, 'delivery', None)
         return delivery.status if delivery else None
+
+
+class WebhookEventSerializer(serializers.ModelSerializer):
+    """A status event the provider reported for a delivery."""
+
+    class Meta:
+        model = WebhookEvent
+        fields = ['provider_event_id', 'payload', 'received_at', 'processed_at']
+
+
+class DeliverySerializer(serializers.ModelSerializer):
+    """A delivery with its send history: attempts, last error and the provider's status events."""
+
+    webhook_events = WebhookEventSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Delivery
+        fields = [
+            'id',
+            'delivery_id',
+            'reminder',
+            'status',
+            'attempts',
+            'provider_message_id',
+            'last_error',
+            'claimed_at',
+            'created_at',
+            'updated_at',
+            'webhook_events',
+        ]
