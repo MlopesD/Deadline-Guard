@@ -95,6 +95,13 @@ class WebhookEvent(models.Model):
     """A delivery status event received from the provider, stored once per provider event id."""
 
     provider_event_id = models.CharField(max_length=255, unique=True)
+    delivery = models.ForeignKey(
+        Delivery,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='webhook_events',
+    )
     payload = models.JSONField()
     received_at = models.DateTimeField(auto_now_add=True)
     processed_at = models.DateTimeField(null=True, blank=True)

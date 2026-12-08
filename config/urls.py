@@ -26,4 +26,5 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('health/', health_view, name='health'),
     path('fake-provider/', include('fake_provider.urls')),
+    path('', include('notifications.api.urls')),
 ]

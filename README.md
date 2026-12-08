@@ -5,9 +5,9 @@ that fall on a weekend or a UK bank holiday roll over to the next business day, 
 reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
 (project layout, Poetry, Docker, Celery wiring), the data model, the business-day
-calculation, the bank holidays client, the fake messaging provider and the delivery
-pipeline, and will grow to cover the webhook receiver, the API and the manual test plan
-as those pieces land.
+calculation, the bank holidays client, the fake messaging provider, the delivery
+pipeline and the webhook receiver, and will grow to cover the API and the manual test
+plan as those pieces land.
 
 ## Running it
 
@@ -73,7 +73,7 @@ enough that the extra nesting would not pay for itself.
 
 ```
 matters:        Matter 1--* Deadline
-notifications:  Deadline 1--* Reminder 1--1 Delivery        WebhookEvent (standalone)
+notifications:  Deadline 1--* Reminder 1--1 Delivery 1--* WebhookEvent
 ```
 
 - **Matter**: a case or file. `reference` is unique; `division` is one of
@@ -88,7 +88,9 @@ notifications:  Deadline 1--* Reminder 1--1 Delivery        WebhookEvent (standa
 - **Delivery**: the send job for one reminder, and the equivalent of a job-tracking
   table (`status`, `attempts`, `last_error`, `claimed_at`). See below.
 - **WebhookEvent**: every delivery-status callback received from the provider, stored
-  once per `provider_event_id`.
+  once per `provider_event_id`. Its nullable `delivery` link (null for events naming an
+  unknown delivery) gives each delivery an audit trail of what the provider reported,
+  shown inline in the admin.
 
 Normal flow: Celery beat finds reminders whose `scheduled_at` has passed and that have
 no delivery yet, creates a `pending` delivery for each and enqueues a send task. The
@@ -247,6 +249,38 @@ permanent). `HttpMessagingProvider` is the only implementation; the URL comes fr
 default `20/s`). It applies per worker process, so the real ceiling is that times the
 number of workers; a global limit would need a shared token bucket in Redis.
 
+## Webhook receiver
+
+`POST /webhooks/provider/` takes the provider's status events (`event_id`,
+`delivery_id`, `provider_message_id`, `status` of `sent`, `delivered` or `failed`).
+
+1. **Signature first, on the raw body.** The HMAC-SHA256 of `"<timestamp>.<body>"` is
+   checked against the raw request bytes before DRF parses anything, since re-serialising
+   the JSON could change the bytes. The comparison uses `hmac.compare_digest`, which
+   takes the same time wherever the strings differ. A timestamp more than 5 minutes away
+   from now is rejected, so a captured webhook cannot be replayed later. Any failure
+   returns `401` with a generic message; the specific reason only goes to the log.
+2. **Deduplicate.** The event is stored with `get_or_create` on the unique
+   `provider_event_id`; a second copy returns `200` with `duplicate` and changes nothing.
+3. **Only move forward.** The delivery row is locked (`select_for_update`) and the new
+   status is applied only from an allowed previous status: `sent` from
+   `pending`/`sending`/`failed`, `delivered` from those plus `sent`, `failed` from
+   `pending`/`sending`/`sent`. A late `sent` after `delivered` is stored but `ignored`.
+   `failed` can move forward because the provider knows better than our worker, which
+   may have given up on timeouts for a message that did go out.
+4. **Fill in the provider's message id** if the worker never got it (its request timed
+   out after the provider had accepted).
+
+Steps 2 to 4 run in one transaction: if anything fails, the event is not stored either,
+the provider gets a `5xx` and retries. Events for an unknown `delivery_id` are stored
+unprocessed (`processed_at` empty, no delivery link) and answered with `200`; a `4xx`
+would make the provider retry forever something that can never succeed.
+
+**The receiver has its own signature code instead of importing the fake provider's.**
+The receiver implements the provider's documented scheme; the sandbox app would not
+exist in production. A test signs with the fake provider's code and verifies with the
+receiver's, so the two cannot drift apart.
+
 ## Testing approach
 
 Few tests, aimed at what would hurt in production:
@@ -269,6 +303,13 @@ Few tests, aimed at what would hurt in production:
   webhook; the claim only takes pending or abandoned deliveries; the Beat scan creates
   one delivery per due reminder however often it runs, ignores future reminders, and
   picks up a delivery abandoned by a dead worker.
+- Webhook receiver, against the real database: a valid event moves the delivery forward
+  and is linked to it; a wrong secret, a stale timestamp, missing headers or a tampered
+  body give `401` and store nothing; an invalid body gives `400`; a duplicate event is
+  stored and applied once; out-of-order events never move a delivery backwards; the
+  provider's `delivered` overrides a `failed` recorded by our worker; an unknown delivery
+  is kept unprocessed. One integration test runs the fake provider's real webhook task
+  with its HTTP call routed into the receiver, and checks the delivery ends `delivered`.
 
 Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
 logic, the database queries and locks, the Celery tasks and their retries, which run
@@ -377,6 +418,6 @@ directory.
 Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
 the data model with its migrations and admin registration, the business-day
 calculation, the GOV.UK holidays client, the fake messaging provider, the delivery
-pipeline (Beat scan, claim, send task with retries), and their tests (runnable locally
-or in Docker). Not done yet: webhook receiver (until then the provider's webhooks get a
-404 and retry, so deliveries stop at `sent`) and the API; those are the next commits.
+pipeline (Beat scan, claim, send task with retries), the signed webhook receiver, and
+their tests (runnable locally or in Docker). Deliveries now go end to end from
+`pending` to `delivered`. Not done yet: the API, which is the next commit.
