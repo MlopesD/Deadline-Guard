@@ -85,7 +85,7 @@ DATABASES = {
         'NAME': os.environ.get('POSTGRES_DB', 'deadline_guard'),
         'USER': os.environ.get('POSTGRES_USER', 'deadline_guard'),
         'PASSWORD': os.environ.get('POSTGRES_PASSWORD', 'deadline_guard'),
-        'HOST': os.environ.get('POSTGRES_HOST', 'db'),
+        'HOST': os.environ.get('POSTGRES_HOST', 'localhost'),
         'PORT': os.environ.get('POSTGRES_PORT', '5432'),
     }
 }
@@ -98,6 +98,18 @@ REDIS_URL = os.environ.get('REDIS_URL', 'redis://redis:6379/0')
 
 CELERY_BROKER_URL = REDIS_URL
 
+# Ack after the task finishes, not when it starts, so a worker dying mid-send gets the message redelivered.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+
+CELERY_BEAT_SCHEDULE = {
+    'dispatch-due-reminders': {
+        'task': 'notifications.tasks.dispatch_due_reminders',
+        'schedule': 30.0,
+    },
+}
+
 CACHES = {
     'default': {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
@@ -109,6 +121,12 @@ CACHES = {
 # GOV.UK bank holidays feed
 
 BANK_HOLIDAYS_URL = os.environ.get('BANK_HOLIDAYS_URL', 'https://www.gov.uk/bank-holidays.json')
+
+
+# Messaging provider used to send reminders; points at the fake provider by default
+
+MESSAGING_PROVIDER_URL = os.environ.get('MESSAGING_PROVIDER_URL', 'http://web:8000/fake-provider/messages/')
+MESSAGING_PROVIDER_RATE_LIMIT = os.environ.get('MESSAGING_PROVIDER_RATE_LIMIT', '20/s')
 
 
 # Delivery status webhooks (signed by the provider, received by notifications)

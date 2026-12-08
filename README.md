@@ -5,8 +5,9 @@ that fall on a weekend or a UK bank holiday roll over to the next business day, 
 reminders go out through a swappable, sandboxed messaging provider. This is a
 work-in-progress take-home project. This document currently covers the skeleton
 (project layout, Poetry, Docker, Celery wiring), the data model, the business-day
-calculation, the bank holidays client and the fake messaging provider, and will grow to
-cover the API, delivery pipeline and manual test plan as those pieces land.
+calculation, the bank holidays client, the fake messaging provider and the delivery
+pipeline, and will grow to cover the webhook receiver, the API and the manual test plan
+as those pieces land.
 
 ## Running it
 
@@ -37,17 +38,22 @@ docker compose run --rm --build tests
 ```
 
 The `tests` service is behind a compose profile, so `docker compose up` never starts it.
-With Poetry installed locally, the same suite and the static checks run with:
+With Poetry installed locally, the same suite and the static checks run against the
+compose Postgres, published on `localhost:5432` (set `POSTGRES_HOST_PORT` to use another
+host port, and `POSTGRES_PORT` to match):
 
 ```bash
 poetry install
+docker compose up -d db
 poetry run pytest
 poetry run ruff check .
 poetry run mypy .
 ```
 
-The tests never touch the network or Redis: GOV.UK is mocked and the cache is swapped
-for Django's in-memory cache in `tests/conftest.py`.
+Tests that need the database use a real Postgres test database (pytest-django creates and
+drops it) and build their rows with the factory-boy factories in `tests/factories.py`.
+They never touch the network or Redis: outgoing HTTP is mocked, the cache is swapped for
+Django's in-memory cache and Celery tasks run eagerly, all in `tests/conftest.py`.
 
 ## Project layout
 
@@ -194,6 +200,53 @@ would be schema for something that does not exist in production.
 API key. It was left out because the endpoint only exists to be called by this service
 inside the compose network.
 
+## Delivery pipeline
+
+Celery over Redis is at-least-once: a task can run twice (a redelivered message, Beat
+queueing the same delivery again, a retry after a timeout that actually got through).
+The pipeline does not try to prevent duplicate runs; it makes them harmless.
+
+1. **Beat, every 30 seconds** (`dispatch_due_reminders`): creates a `Delivery` for every
+   reminder whose `scheduled_at` has passed and has none yet, with
+   `bulk_create(ignore_conflicts=True)`. The one-to-one link between reminder and delivery
+   means overlapping runs cannot create a second one. It queues a send task per new
+   delivery with `transaction.on_commit`, so a worker never looks for a row that is not
+   committed yet.
+2. **Worker** (`send_delivery`): claims the delivery inside a transaction with
+   `select_for_update(skip_locked=True)`. Only a `pending` delivery, or a `sending` one
+   whose claim is older than 60 seconds, can be claimed; the claim moves it to `sending`,
+   increments `attempts` and stores `claimed_at`. A second worker skips the locked row
+   instead of waiting, and a run that finds nothing to claim does nothing.
+3. **Send**: the message goes to the provider with `delivery_id` as its idempotency key
+   and explicit connect/read timeouts.
+   - Accepted: stores `provider_message_id` and moves `sending` to `sent` in one
+     conditional `UPDATE`, so a webhook that already set `delivered` is not undone.
+   - Timeout, connection error, 429 or 5xx: back to `pending` with `last_error`, retried
+     with exponential backoff and full jitter (up to 5 retries, 5s base, 300s cap). If a
+     timed-out attempt did reach the provider, the retry gets the same
+     `provider_message_id` back instead of a second message.
+   - Other 4xx, or the last retry failing: `failed`, with the error in `last_error`.
+4. **Recovery**: the same Beat run re-queues deliveries that look lost: `sending` with an
+   expired claim (the worker died mid-send) or `pending` for more than 10 minutes (the
+   queued task was lost). `task_acks_late` and `task_reject_on_worker_lost` also make Redis
+   redeliver a task whose worker died, after the broker's visibility timeout (1 hour by
+   default); the Beat sweep is what recovers it within a minute.
+
+**The `Delivery` table is the dead-letter queue.** Celery over Redis has no native DLQ. A
+delivery that runs out of retries stays in the table as `failed`, with `attempts` and
+`last_error`, filterable in the admin; it is durable (Postgres, not Redis) and can be
+re-driven by setting it back to `pending`, safely, because the provider deduplicates by
+`delivery_id`.
+
+**The provider is a `Protocol`.** `notifications/providers/base.py` defines
+`MessagingProvider.send(OutgoingMessage) -> SendResult` and two errors (temporary,
+permanent). `HttpMessagingProvider` is the only implementation; the URL comes from
+`MESSAGING_PROVIDER_URL`, which points at the fake provider by default.
+
+**Rate limiting.** `send_delivery` has a Celery `rate_limit` (`MESSAGING_PROVIDER_RATE_LIMIT`,
+default `20/s`). It applies per worker process, so the real ceiling is that times the
+number of workers; a global limit would need a shared token bucket in Redis.
+
 ## Testing approach
 
 Few tests, aimed at what would hurt in production:
@@ -209,9 +262,17 @@ Few tests, aimed at what would hurt in production:
   accepts, so the retry gets the same message; webhook signatures match the body and
   change if the body or timestamp is tampered with; invalid bodies are rejected; outcomes
   are reproducible and follow the configured rates.
+- Delivery pipeline, against the real database: running the send task twice calls the
+  provider once; temporary failures (503, timeout) are retried with the same
+  `delivery_id` until sent; exhausted retries end in `failed` with the error kept; a 4xx
+  fails without retrying; a late provider answer does not undo a `delivered` set by a
+  webhook; the claim only takes pending or abandoned deliveries; the Beat scan creates
+  one delivery per due reminder however often it runs, ignores future reminders, and
+  picks up a delivery abandoned by a dead worker.
 
 Only the external HTTP calls are mocked. Everything else (parsing, validation, the cache
-logic, the Celery tasks, which run eagerly) runs for real against an in-memory cache.
+logic, the database queries and locks, the Celery tasks and their retries, which run
+eagerly) runs for real.
 
 ## Decisions made for this skeleton
 
@@ -233,8 +294,8 @@ exact same resolved versions.
 **Dependency pinning with `~=`.** Most dependencies use the compatible-release operator
 (for example `celery (~=5.7)`, `django (~=5.2.0)`) instead of spelled-out
 `>=x,<y` ranges. It expresses the same intent (take patch/minor fixes, never jump a
-breaking major or minor) in less text. Six packages
-(`djangorestframework`, `psycopg`, `requests`, `factory-boy`, `mypy`, `django-stubs`)
+breaking major or minor) in less text. Five packages
+(`djangorestframework`, `psycopg`, `requests`, `mypy`, `django-stubs`)
 keep an explicit `>=a.b.c,<next-major` range instead, because their current minimum has
 a patch component that `~=` cannot express without also narrowing the upper bound
 further than intended.
@@ -250,13 +311,11 @@ strings with sensible defaults (`DJANGO_SECRET_KEY`, `DJANGO_DEBUG`,
 `DJANGO_ALLOWED_HOSTS`, the `POSTGRES_*` and `REDIS_URL` variables). `os.environ.get`
 with a default argument covers it.
 
-**Celery configured, no tasks yet.** `config/celery.py` wires the Celery app to Django
+**Celery without a result backend.** `config/celery.py` wires the Celery app to Django
 settings and autodiscovers `tasks.py` per app, and `CELERY_BROKER_URL` points at Redis.
-There is deliberately no result backend configured: delivery tasks will be fire-and-forget
-(their outcome is recorded in the `Delivery` model, not in a Celery result store), so a
-result backend would be a piece with no reader. `worker` and `beat` already start
-cleanly against the real broker even though `matters/tasks.py` and
-`notifications/tasks.py` do not exist yet.
+There is deliberately no result backend: delivery tasks are fire-and-forget and their
+outcome is recorded in the `Delivery` model, not in a Celery result store, so a result
+backend would be a piece with no reader.
 
 **A dependency worth calling out: `packaging`.** `kombu` (Celery's transport layer)
 imports `packaging.version.Version` when the Redis transport loads, but does not declare
@@ -317,7 +376,7 @@ directory.
 
 Done: Django project, Docker/compose, env-based settings, Celery wiring, `/health/`,
 the data model with its migrations and admin registration, the business-day
-calculation, the GOV.UK holidays client, the fake messaging provider, and their tests
-(runnable in Docker). Not done yet: delivery dispatch and retries, webhook receiver (until
-then the provider's webhooks get a 404 and retry), API, and the periodic tasks that use
-all of the above; those are the next commits.
+calculation, the GOV.UK holidays client, the fake messaging provider, the delivery
+pipeline (Beat scan, claim, send task with retries), and their tests (runnable locally
+or in Docker). Not done yet: webhook receiver (until then the provider's webhooks get a
+404 and retry, so deliveries stop at `sent`) and the API; those are the next commits.

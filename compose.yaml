@@ -9,6 +9,8 @@ x-django-env: &django-env
   POSTGRES_PORT: "5432"
   REDIS_URL: redis://redis:6379/0
   BANK_HOLIDAYS_URL: ${BANK_HOLIDAYS_URL:-https://www.gov.uk/bank-holidays.json}
+  MESSAGING_PROVIDER_URL: ${MESSAGING_PROVIDER_URL:-http://web:8000/fake-provider/messages/}
+  MESSAGING_PROVIDER_RATE_LIMIT: ${MESSAGING_PROVIDER_RATE_LIMIT:-20/s}
   WEBHOOK_URL: ${WEBHOOK_URL:-http://web:8000/webhooks/provider/}
   WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-insecure-webhook-secret-change-me}
   FAKE_PROVIDER_SEED: ${FAKE_PROVIDER_SEED:-deadline-guard}
@@ -23,6 +25,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-deadline_guard}
       POSTGRES_USER: ${POSTGRES_USER:-deadline_guard}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deadline_guard}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
